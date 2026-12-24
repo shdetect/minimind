@@ -1,5 +1,6 @@
 from torch.utils.data import Dataset
 import torch
+import numpy as np
 import json
 import os
 import random
@@ -55,6 +56,47 @@ class PretrainDataset(Dataset):
         input_ids = torch.tensor(input_ids, dtype=torch.long)
         labels = input_ids.clone()
         labels[input_ids == self.tokenizer.pad_token_id] = -100
+        return input_ids, labels
+
+
+class PackedPretrainDataset(Dataset):
+    """Zero-pad O(1) memmap dataset over packed ``.bin`` streams produced by ``pack_pretrain.py``."""
+
+    def __init__(self, bin_path, max_length=768, mask_bos=True):
+        super().__init__()
+        meta_path = bin_path + ".meta.json"
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        self.bin_path = bin_path
+        self.dtype = np.dtype(meta["dtype"])
+        self.num_tokens = int(meta["num_tokens"])
+        self.bos_token_id = int(meta["bos_token_id"])
+        self.max_length = int(max_length)
+        self.mask_bos = bool(mask_bos)
+        self.num_samples = self.num_tokens // self.max_length
+        self._mm = None
+
+    def _memmap(self):
+        # Lazy per-worker open so forked/spawned DataLoader workers never share a file descriptor.
+        if self._mm is None:
+            self._mm = np.memmap(self.bin_path, dtype=self.dtype, mode="r", shape=(self.num_tokens,))
+        return self._mm
+
+    def __len__(self):
+        return self.num_samples
+
+    def __getitem__(self, index):
+        if index < 0:
+            index += self.num_samples
+        if not (0 <= index < self.num_samples):
+            raise IndexError(f"Index {index} out of range for {self.num_samples} packed chunks")
+        start = index * self.max_length
+        chunk = np.asarray(self._memmap()[start : start + self.max_length], dtype=np.int64)
+        input_ids = torch.from_numpy(chunk)
+        labels = input_ids.clone()
+        if self.mask_bos:
+            # Never grade cross-document <eos> -> <bos> transitions; matches PretrainDataset where <bos> is only at pos 0.
+            labels[input_ids == self.bos_token_id] = -100
         return input_ids, labels
 
 
