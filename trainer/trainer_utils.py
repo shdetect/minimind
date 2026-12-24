@@ -18,6 +18,25 @@ from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_minimind import MiniMindForCausalLM
 
+
+# ======== 模型状态与编译辅助 ========
+def clean_state_dict(model):
+    """Unwrap DDP / torch.compile (whole-model or per-layer) into canonical checkpoint keys."""
+    raw = model.module if isinstance(model, DistributedDataParallel) else model
+    raw = getattr(raw, '_orig_mod', raw)
+    return {k.replace('._orig_mod.', '.'): v for k, v in raw.state_dict().items()}
+
+
+def compile_model(model):
+    """Compile each transformer block independently for fast startup and DDP compatibility."""
+    inner = getattr(model, 'model', None)
+    layers = getattr(inner, 'layers', None)
+    if layers is not None and len(layers) > 0:
+        for i in range(len(layers)):
+            layers[i] = torch.compile(layers[i])
+        return model
+    return torch.compile(model)
+
 # ======== 模型参数量 ========
 def get_model_params(model, config):
     total = sum(p.numel() for p in model.parameters()) / 1e6
@@ -87,14 +106,13 @@ def setup_seed(seed: int):
 
 # ======== 断点保存与续训 ========
 def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoch=0, step=0, wandb=None, save_dir='../checkpoints', **kwargs):
+    save_dir = os.environ.get('MINIMIND_CKPT_DIR', save_dir)
     os.makedirs(save_dir, exist_ok=True)
     moe_path = '_moe' if lm_config.use_moe else ''
     resume_path = f'{save_dir}/{weight}_{lm_config.hidden_size}{moe_path}_resume.pth'
 
     if model is not None:
-        raw_model = model.module if isinstance(model, DistributedDataParallel) else model
-        raw_model = getattr(raw_model, '_orig_mod', raw_model)
-        state_dict = {k: v.cpu() for k, v in raw_model.state_dict().items()}
+        state_dict = {k: v.cpu() for k, v in clean_state_dict(model).items()}
         wandb_id = None
         if wandb:
             if hasattr(wandb, 'get_run'):
