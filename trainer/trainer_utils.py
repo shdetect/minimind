@@ -173,7 +173,7 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
     get_model_params(model, lm_config)
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
     kcfg = get_kernel_config()
-    Logger(f'Kernel Backends: rmsnorm={kcfg.rmsnorm}, qk_rope={kcfg.qk_rope}, moe={kcfg.moe}')
+    Logger(f'Kernel Backends: rmsnorm={kcfg.rmsnorm}, qk_rope={kcfg.qk_rope}, moe={kcfg.moe}, ce={kcfg.ce}')
     return model.to(device), tokenizer
 
 

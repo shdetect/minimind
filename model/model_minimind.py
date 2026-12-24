@@ -3,7 +3,7 @@ from torch import nn
 from transformers.activations import ACT2FN
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
-from .kernels import moe_dispatch_mlp, qk_norm_rope, qkv_proj_qk_norm_rope, rms_norm
+from .kernels import fused_linear_cross_entropy, get_kernel_config, moe_dispatch_mlp, qk_norm_rope, qkv_proj_qk_norm_rope, rms_norm
 
 MOE_ARCH_PRESETS = {
     "plan3": {"num_attention_heads": 16, "num_key_value_heads": 4, "num_experts": 16, "num_experts_per_tok": 4, "moe_intermediate_size": 768, "router_aux_loss_coef": 1e-3},
@@ -284,6 +284,9 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
 
     def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, **kwargs):
         hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, **kwargs)
+        if labels is not None and logits_to_keep == 0 and get_kernel_config().ce != "eager" and not kwargs.get("return_logits", False):
+            loss = fused_linear_cross_entropy(hidden_states[..., :-1, :], self.lm_head.weight, labels[..., 1:], ignore_index=-100)
+            return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=None, past_key_values=past_key_values, hidden_states=hidden_states)
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         logits = self.lm_head(hidden_states[:, slice_indices, :])
         loss = None

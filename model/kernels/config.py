@@ -13,6 +13,7 @@ _OP_VALID: dict[str, tuple[str, ...]] = {
     "rmsnorm": VALID_BACKENDS,
     "qk_rope": VALID_BACKENDS,
     "moe": VALID_BACKENDS,
+    "ce": VALID_BACKENDS,
 }
 
 
@@ -34,6 +35,7 @@ class KernelConfig:
     rmsnorm: BackendName = "auto"
     qk_rope: BackendName = "auto"
     moe: BackendName = "auto"
+    ce: BackendName = "auto"
 
     @classmethod
     def from_env(cls) -> "KernelConfig":
@@ -42,6 +44,7 @@ class KernelConfig:
             rmsnorm=_validate("MINIMIND_RMSNORM_BACKEND", os.environ.get("MINIMIND_RMSNORM_BACKEND", base)),
             qk_rope=_validate("MINIMIND_QK_ROPE_BACKEND", os.environ.get("MINIMIND_QK_ROPE_BACKEND", base)),
             moe=_validate("MINIMIND_MOE_BACKEND", os.environ.get("MINIMIND_MOE_BACKEND", base)),
+            ce=_validate("MINIMIND_CE_BACKEND", os.environ.get("MINIMIND_CE_BACKEND", base)),
         )
 
 
@@ -63,7 +66,7 @@ def get_kernel_config() -> KernelConfig:
 
 def resolve_backend(
     requested: str | None,
-    op: Literal["rmsnorm", "qk_rope", "moe"],
+    op: Literal["rmsnorm", "qk_rope", "moe", "ce"],
 ) -> str:
     if requested is not None:
         return _validate(op, requested, valid=_OP_VALID[op])
@@ -77,6 +80,7 @@ def use_kernels(
     rmsnorm: BackendName | None = None,
     qk_rope: BackendName | None = None,
     moe: BackendName | None = None,
+    ce: BackendName | None = None,
 ) -> Iterator[KernelConfig]:
     """Temporarily swap any subset of operator backends."""
     global _ACTIVE_CONFIG
@@ -84,12 +88,13 @@ def use_kernels(
     cur = prev
     if default is not None:
         d = _validate("default", default)
-        cur = KernelConfig(rmsnorm=d, qk_rope=d, moe=d)
+        cur = KernelConfig(rmsnorm=d, qk_rope=d, moe=d, ce=d)
     nxt = replace(
         cur,
         rmsnorm=_validate("rmsnorm", rmsnorm) if rmsnorm is not None else cur.rmsnorm,
         qk_rope=_validate("qk_rope", qk_rope) if qk_rope is not None else cur.qk_rope,
         moe=_validate("moe", moe) if moe is not None else cur.moe,
+        ce=_validate("ce", ce) if ce is not None else cur.ce,
     )
     _ACTIVE_CONFIG = nxt
     try:

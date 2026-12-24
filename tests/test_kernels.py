@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from model.kernels import (
+    fused_linear_cross_entropy,
     get_kernel_config,
     is_cudnn_cutedsl_available,
     moe_dispatch_mlp,
@@ -123,6 +124,50 @@ def test_moe_imbalanced_and_empty_experts():
         errs = [_rel_err(outs[b][i], outs["eager"][i]) for i in range(5)]
         assert max(errs) < 2.5e-2, f"moe {b} errs={errs}"
     print(f"[PASS] moe imbalanced + empty-expert parity (cudnn={[round(_rel_err(outs['cudnn'][i], outs['eager'][i]), 5) for i in range(5)]})")
+
+
+def test_chunked_ce_parity_and_edge_cases():
+    for v, n, chunk in ((6400, 1024, 256), (32000, 512, 256)):
+        torch.manual_seed(9 + v)
+        h0 = torch.randn(n, 1024, device="cuda", dtype=torch.bfloat16) * 0.5
+        w0 = torch.randn(v, 1024, device="cuda", dtype=torch.float32) * 0.02
+        y = torch.randint(0, v, (n,), device="cuda")
+        y[::3] = -100
+
+        outs = {}
+        for b in ("eager", "torch", "cudnn"):
+            h = h0.clone().requires_grad_(True)
+            w = w0.clone().requires_grad_(True)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                loss = fused_linear_cross_entropy(h, w, y, ignore_index=-100, chunk_size=chunk, backend=b)
+            loss.backward()
+            outs[b] = (loss.item(), h.grad.detach(), w.grad.detach())
+
+        h_ref = h0.clone().requires_grad_(True)
+        w_ref = w0.clone().requires_grad_(True)
+        loss_ref = F.cross_entropy(F.linear(h_ref, w_ref.to(h_ref.dtype)).float(), y, ignore_index=-100)
+        loss_ref.backward()
+        ref = (loss_ref.item(), h_ref.grad.detach(), w_ref.grad.detach())
+
+        for b in ("torch", "cudnn"):
+            assert abs(outs[b][0] - ref[0]) < 2e-3, f"ce V={v} {b} loss mismatch: {outs[b][0]} vs {ref[0]}"
+            assert _rel_err(outs[b][1], ref[1]) < 1.5e-2, f"ce V={v} {b} dh err"
+            assert _rel_err(outs[b][2], ref[2]) < 1.5e-2, f"ce V={v} {b} dw err"
+        assert abs(outs["cudnn"][0] - ref[0]) < 2e-4, f"ce V={v} cudnn FP32 loss precision regression"
+
+    h_ign = torch.randn(128, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w_ign = torch.randn(6400, 1024, device="cuda", dtype=torch.float32, requires_grad=True)
+    y_ign = torch.full((128,), -100, device="cuda", dtype=torch.long)
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            loss_ign = fused_linear_cross_entropy(h_ign, w_ign, y_ign, backend="cudnn")
+        loss_ign.backward()
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    assert loss_ign.item() == 0.0 and h_ign.grad.abs().max().item() == 0.0 and w_ign.grad.abs().max().item() == 0.0
+    print("[PASS] fused chunked linear cross-entropy parity (V=6400 single-pass & V=32000 loop + all-ignored + ZERO sync)")
 
 
 def test_dense_full_model_grad_parity():
@@ -259,7 +304,8 @@ if __name__ == "__main__":
     test_rmsnorm_parity()
     test_qk_norm_rope_parity()
     test_moe_imbalanced_and_empty_experts()
+    test_chunked_ce_parity_and_edge_cases()
     test_dense_full_model_grad_parity()
     test_full_model_zero_sync_dispatch_and_dynamo()
     test_compiled_checkpoint_legacy_and_kvcache()
-    print("\nALL STAGE-3 KERNEL VERIFICATION GATES PASSED!")
+    print("\nALL STAGE-4 KERNEL VERIFICATION GATES PASSED!")
