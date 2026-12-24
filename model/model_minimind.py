@@ -3,7 +3,7 @@ from torch import nn
 from transformers.activations import ACT2FN
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
-from .kernels import fused_linear_cross_entropy, get_kernel_config, moe_dispatch_mlp, qk_norm_rope, qkv_proj_qk_norm_rope, rms_norm
+from .kernels import fused_linear_cross_entropy, get_kernel_config, linear_op, moe_dispatch_mlp, qk_norm_rope, qkv_proj_qk_norm_rope, rms_norm, sdpa_op
 
 MOE_ARCH_PRESETS = {
     "plan3": {"num_attention_heads": 16, "num_key_value_heads": 4, "num_experts": 16, "num_experts_per_tok": 4, "moe_intermediate_size": 768, "router_aux_loss_coef": 1e-3},
@@ -139,7 +139,7 @@ class Attention(nn.Module):
             xv = torch.cat([past_key_value[1], xv], dim=1)
         past_kv = (xk, xv) if use_cache else None
         if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
-            output = F.scaled_dot_product_attention(
+            output = sdpa_op(
                 xq.transpose(1, 2), xk.transpose(1, 2), xv.transpose(1, 2),
                 dropout_p=self.dropout if self.training else 0.0,
                 is_causal=self.is_causal,
@@ -152,7 +152,7 @@ class Attention(nn.Module):
             if attention_mask is not None: scores += (1.0 - attention_mask.to(scores.dtype).unsqueeze(1).unsqueeze(2)) * -1e9
             output = self.attn_dropout(F.softmax(scores, dim=-1).type_as(xq)) @ xv
         output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
-        output = self.resid_dropout(self.o_proj(output))
+        output = self.resid_dropout(linear_op(output, self.o_proj.weight))
         return output, past_kv
 
 class FeedForward(nn.Module):
@@ -165,7 +165,7 @@ class FeedForward(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
-        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+        return linear_op(self.act_fn(linear_op(x, self.gate_proj.weight)) * linear_op(x, self.up_proj.weight), self.down_proj.weight)
 
 class MOEFeedForward(nn.Module):
     def __init__(self, config: MiniMindConfig):

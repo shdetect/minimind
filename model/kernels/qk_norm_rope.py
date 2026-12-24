@@ -7,6 +7,7 @@ import torch.nn.functional as F
 
 from ._cudnn_loader import ensure_cudnn_loaded, is_cudnn_cutedsl_available
 from .config import resolve_backend
+from .linear_mxfp8 import linear_op
 
 _MIN_CUDNN_TOKENS = 64
 _SUPPORTED_HEAD_DIMS = frozenset((16, 32, 64, 128, 256))
@@ -480,7 +481,7 @@ def qkv_proj_qk_norm_rope(
         q, k = _eager_qk_norm_rope(q, k, q_norm_weight, k_norm_weight, cos, sin, eps)
         return q, k, v
 
-    qkv = F.linear(x, torch.cat((q_weight, k_weight, v_weight), dim=0))
+    qkv = linear_op(x, torch.cat((q_weight, k_weight, v_weight), dim=0))
     if (
         mode in ("auto", "cudnn")
         and qkv.is_cuda

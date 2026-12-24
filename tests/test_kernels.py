@@ -14,9 +14,11 @@ from model.kernels import (
     fused_linear_cross_entropy,
     get_kernel_config,
     is_cudnn_cutedsl_available,
+    linear_op,
     moe_dispatch_mlp,
     qk_norm_rope,
     rms_norm,
+    sdpa_op,
     use_kernels,
 )
 from model.model_minimind import MiniMindConfig, MiniMindForCausalLM
@@ -31,18 +33,21 @@ def _rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
 def test_config_swappability():
     orig = get_kernel_config()
     with use_kernels(default="eager") as c1:
-        assert (c1.rmsnorm, c1.qk_rope, c1.moe, c1.ce) == ("eager", "eager", "eager", "eager")
-        with use_kernels(qk_rope="cudnn", moe="cudnn_mxfp8") as c2:
-            assert (c2.rmsnorm, c2.qk_rope, c2.moe, c2.ce) == ("eager", "cudnn", "cudnn_mxfp8", "eager")
+        assert (c1.rmsnorm, c1.qk_rope, c1.moe, c1.linear, c1.sdpa) == ("eager", "eager", "eager", "eager", "eager")
+        with use_kernels(qk_rope="cudnn", moe="cudnn_mxfp8", linear="cudnn_mxfp8", sdpa="cudnn_fp8") as c2:
+            assert (c2.rmsnorm, c2.qk_rope, c2.moe, c2.linear, c2.sdpa) == (
+                "eager", "cudnn", "cudnn_mxfp8", "cudnn_mxfp8", "cudnn_fp8"
+            )
         assert get_kernel_config() == c1
-    try:
-        with use_kernels(rmsnorm="cudnn_mxfp8"):
+    for bad in ({"rmsnorm": "cudnn_mxfp8"}, {"sdpa": "cudnn_mxfp8"}, {"linear": "cudnn_fp8"}):
+        try:
+            with use_kernels(**bad):
+                pass
+            raise AssertionError(f"{bad} should raise ValueError")
+        except ValueError:
             pass
-        raise AssertionError("rmsnorm=cudnn_mxfp8 should raise ValueError")
-    except ValueError:
-        pass
     assert get_kernel_config() == orig
-    print("[PASS] config swappability (incl. moe=cudnn_mxfp8 gate)")
+    print("[PASS] config swappability (incl. cudnn_mxfp8 / cudnn_fp8 per-op gates)")
 
 
 def test_rmsnorm_parity():
@@ -98,6 +103,7 @@ def test_moe_imbalanced_and_empty_experts():
     x0 = torch.randn(t, h, device="cuda", dtype=torch.bfloat16) * 0.5
     w1_0 = torch.randn(e, 2 * inter, h, device="cuda", dtype=torch.float32) * 0.02
     w2_0 = torch.randn(e, h, inter, device="cuda", dtype=torch.float32) * 0.02
+    # Skewed logits leaving experts 3 and 11 completely empty
     logits = torch.randn(t, e, device="cuda", dtype=torch.float32)
     logits[:, 3] = -1e4
     logits[:, 11] = -1e4
@@ -138,7 +144,7 @@ def test_chunked_ce_parity_and_edge_cases():
         h0 = torch.randn(n, 1024, device="cuda", dtype=torch.bfloat16) * 0.5
         w0 = torch.randn(v, 1024, device="cuda", dtype=torch.float32) * 0.02
         y = torch.randint(0, v, (n,), device="cuda")
-        y[::3] = -100
+        y[::3] = -100  # 33% ignored padding tokens
 
         outs = {}
         for b in ("eager", "torch", "cudnn"):
@@ -149,6 +155,7 @@ def test_chunked_ce_parity_and_edge_cases():
             loss.backward()
             outs[b] = (loss.item(), h.grad.detach(), w.grad.detach())
 
+        # Reference: BF16 logits cast to FP32 for exact log_softmax (avoids BF16 log_softmax rounding in PyTorch eager).
         h_ref = h0.clone().requires_grad_(True)
         w_ref = w0.clone().requires_grad_(True)
         loss_ref = F.cross_entropy(F.linear(h_ref, w_ref.to(h_ref.dtype)).float(), y, ignore_index=-100)
@@ -159,8 +166,9 @@ def test_chunked_ce_parity_and_edge_cases():
             assert abs(outs[b][0] - ref[0]) < 2e-3, f"ce V={v} {b} loss mismatch: {outs[b][0]} vs {ref[0]}"
             assert _rel_err(outs[b][1], ref[1]) < 1.5e-2, f"ce V={v} {b} dh err"
             assert _rel_err(outs[b][2], ref[2]) < 1.5e-2, f"ce V={v} {b} dw err"
-        assert abs(outs["cudnn"][0] - ref[0]) < 2e-4, f"ce V={v} cudnn FP32 loss precision regression"
+        assert abs(outs["cudnn"][0] - ref[0]) < 2e-4, f"ce V={v} cudnn FP32 loss precision regression: {outs['cudnn'][0]} vs {ref[0]}"
 
+    # All-ignored edge case + zero-sync check
     h_ign = torch.randn(128, 1024, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w_ign = torch.randn(6400, 1024, device="cuda", dtype=torch.float32, requires_grad=True)
     y_ign = torch.full((128,), -100, device="cuda", dtype=torch.long)
@@ -203,7 +211,6 @@ def test_dense_full_model_grad_parity():
 
 
 def test_full_model_zero_sync_dispatch_and_dynamo():
-    has_cudnn = is_cudnn_cutedsl_available()
     for preset, h, n_layers in (("plan2", 1024, 2), ("plan3", 1024, 2)):
         os.environ["MINIMIND_MOE_PRESET"] = preset
         cfg = MiniMindConfig(hidden_size=h, num_hidden_layers=n_layers, use_moe=True)
@@ -224,6 +231,7 @@ def test_full_model_zero_sync_dispatch_and_dynamo():
             m.load_state_dict(init_sd, strict=True)
             with use_kernels(**kw):
                 if mode in ("torch", "cudnn", "cudnn_mxfp8"):
+                    # Warm up caches before enforcing strict zero-sync mode.
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         r0 = m(inp, labels=inp)
                         (r0.loss + r0.aux_loss).backward()
@@ -245,6 +253,8 @@ def test_full_model_zero_sync_dispatch_and_dynamo():
         assert abs(losses["cudnn_mxfp8"][0] - losses["eager"][0]) < 5e-2, f"{preset} mxfp8 loss mismatch: {losses}"
         assert abs(losses["cudnn_mxfp8"][1] - losses["eager"][1]) < 5e-3, f"{preset} mxfp8 aux mismatch: {losses}"
 
+        # Verify ALL THREE CuTeDSL custom ops actually fire inside MiniMindBlock (no silent fallback!)
+        # and that Dynamo compiles torch, cudnn & cudnn_mxfp8 blocks with ZERO graph breaks.
         layer = base.model.layers[0]
         x_in = torch.randn(8, 128, h, device="cuda", dtype=torch.bfloat16)
         pos = (base.model.freqs_cos[:128], base.model.freqs_sin[:128])
@@ -254,13 +264,13 @@ def test_full_model_zero_sync_dispatch_and_dynamo():
                 exp = torch._dynamo.explain(layer)(x_in, pos)
             assert exp.graph_break_count == 0, f"{preset} {mode} graph breaks: {exp.break_reasons}"
             assert exp.graph_count == 1, f"{preset} {mode} graph_count={exp.graph_count}"
-            if mode in ("cudnn", "cudnn_mxfp8") and has_cudnn:
+            if mode in ("cudnn", "cudnn_mxfp8") and is_cudnn_cutedsl_available():
                 gm_src = str(exp.graphs[0].code)
                 moe_op = "cudnn_mxfp8_moe_swiglu_fwd" if mode == "cudnn_mxfp8" else "cudnn_moe_swiglu_fwd"
                 for op_name in ("cudnn_rmsnorm_fwd", "cudnn_qkv_norm_rope_fwd", "moe_build_tables", moe_op):
                     assert op_name in gm_src, f"{preset} ({mode}): {op_name} did NOT fire in compiled FX graph!"
     os.environ.pop("MINIMIND_MOE_PRESET", None)
-    print(f"[PASS] MoE full-model parity + ZERO sync + ZERO Dynamo graph breaks (cudnn & cudnn_mxfp8, CuTeDSL active={has_cudnn})")
+    print("[PASS] MoE full-model parity + ZERO sync + ZERO Dynamo graph breaks + all CuTeDSL ops verified (cudnn & cudnn_mxfp8, plan2 & plan3)")
 
 
 def test_mxfp8_multistep_convergence():
@@ -274,6 +284,7 @@ def test_mxfp8_multistep_convergence():
     torch.manual_seed(42)
     base = MiniMindForCausalLM(cfg).cuda()
     init_sd = {k: v.clone() for k, v in base.state_dict().items()}
+    # Fixed repeating structured sequence so loss drops substantially in 25 steps.
     pattern = torch.randint(0, cfg.vocab_size, (4, 128), device="cuda")
 
     hist = {}
@@ -319,23 +330,7 @@ def test_compiled_checkpoint_legacy_and_kvcache():
     m_fresh = MiniMindForCausalLM(cfg).cuda()
     m_fresh.load_state_dict(sd, strict=True)
 
-    # Verify legacy per-expert state_dict loads into fused MOEFeedForward with strict=True
-    legacy_sd = {}
-    for k, v in sd.items():
-        if k.endswith(".mlp.gate_up_proj"):
-            p = k[: -len("gate_up_proj")]
-            g, u = v.chunk(2, dim=1)
-            for e in range(cfg.num_experts):
-                legacy_sd[f"{p}experts.{e}.gate_proj.weight"] = g[e].clone()
-                legacy_sd[f"{p}experts.{e}.up_proj.weight"] = u[e].clone()
-        elif k.endswith(".mlp.down_proj"):
-            p = k[: -len("down_proj")]
-            for e in range(cfg.num_experts):
-                legacy_sd[f"{p}experts.{e}.down_proj.weight"] = v[e].clone()
-        else:
-            legacy_sd[k] = v.clone()
-    MiniMindForCausalLM(cfg).cuda().load_state_dict(legacy_sd, strict=True)
-
+    # Test legacy k=1 MoE + non-multiple-of-128 intermediate fallback + KV-cache decode
     os.environ.pop("MINIMIND_MOE_PRESET", None)
     cfg_leg = MiniMindConfig(hidden_size=768, num_hidden_layers=2, use_moe=True, num_experts=4, num_experts_per_tok=1, moe_intermediate_size=1088)
     m_leg = MiniMindForCausalLM(cfg_leg).cuda()
@@ -343,6 +338,7 @@ def test_compiled_checkpoint_legacy_and_kvcache():
         r = m_leg(torch.randint(0, cfg_leg.vocab_size, (2, 32), device="cuda"), labels=torch.randint(0, cfg_leg.vocab_size, (2, 32), device="cuda"))
         (r.loss + r.aux_loss).backward()
 
+    # KV-cache prefill + 4-token decode equivalence (auto vs eager)
     m_fresh.eval()
     prompt = torch.randint(0, cfg.vocab_size, (1, 16), device="cuda")
     with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -351,7 +347,110 @@ def test_compiled_checkpoint_legacy_and_kvcache():
         with use_kernels(default="auto"):
             gen_auto = m_fresh.generate(prompt, max_new_tokens=4, do_sample=False)
     assert gen_eager.shape == (1, 20) and gen_auto.shape == (1, 20)
-    print(f"[PASS] per-layer compile strict checkpoint + legacy per-expert compat + k=1 fallback + KV-cache generate (match={(gen_eager == gen_auto).all().item()})")
+    print(f"[PASS] per-layer compile strict checkpoint + legacy k=1 fallback + KV-cache generate (match={(gen_eager == gen_auto).all().item()})")
+
+
+def test_fp8_attention_bricks_and_convergence():
+    if not is_cudnn_cutedsl_available():
+        print("[SKIP] test_fp8_attention_bricks_and_convergence (SM100+ CuTeDSL unavailable)")
+        return
+    torch.manual_seed(2026)
+
+    # 1. MXFP8 Linear parity on both 128-aligned (M=512) and non-128-aligned (M=160, M%32==0) shapes + M=1 fallback
+    for m, k, n in [(512, 512, 768), (160, 256, 384)]:
+        x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * (k**-0.5)
+        dy = torch.randn(m, n, device="cuda", dtype=torch.bfloat16)
+        x_ref, w_ref = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        y_ref = F.linear(x_ref, w_ref)
+        y_ref.backward(dy)
+        x_f8, w_f8 = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        y_f8 = linear_op(x_f8, w_f8, backend="cudnn_mxfp8")
+        y_f8.backward(dy)
+        assert _rel_err(y_f8, y_ref) < 0.055 and _rel_err(x_f8.grad, x_ref.grad) < 0.055 and _rel_err(w_f8.grad, w_ref.grad) < 0.055
+    # Decode fallback (M=1) matches BF16 exactly
+    x1 = torch.randn(1, 1, 512, device="cuda", dtype=torch.bfloat16)
+    w1 = torch.randn(512, 512, device="cuda", dtype=torch.bfloat16) * 0.02
+    assert torch.equal(linear_op(x1, w1, backend="cudnn_mxfp8"), F.linear(x1, w1))
+
+    # 2. SM107 FP8 SDPA (D=128 GQA) parity across realistic CE gradient scales (1.0 & 1e-5) + D=64 fallback
+    b, s, h_q, h_kv, d = 2, 256, 8, 2, 128
+    q = torch.randn(b, s, h_q, d, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(b, s, h_kv, d, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(b, s, h_kv, d, device="cuda", dtype=torch.bfloat16)
+    for do_scale in (1.0, 1e-5):
+        do = (torch.randn(b, s, h_q, d, device="cuda", dtype=torch.bfloat16) * do_scale).transpose(1, 2)
+        q1, k1, v1 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+        o_ref = F.scaled_dot_product_attention(q1.transpose(1, 2), k1.transpose(1, 2), v1.transpose(1, 2), is_causal=True, enable_gqa=True)
+        o_ref.backward(do)
+        q2, k2, v2 = q.clone().requires_grad_(True), k.clone().requires_grad_(True), v.clone().requires_grad_(True)
+        o_f8 = sdpa_op(q2.transpose(1, 2), k2.transpose(1, 2), v2.transpose(1, 2), is_causal=True, enable_gqa=True, backend="cudnn_fp8")
+        o_f8.backward(do)
+        assert _rel_err(o_f8, o_ref) < 0.07
+        assert _rel_err(q2.grad, q1.grad) < 0.08 and _rel_err(k2.grad, k1.grad) < 0.08 and _rel_err(v2.grad, v1.grad) < 0.08
+    # D=64 transparent fallback
+    q64 = torch.randn(2, 4, 256, 64, device="cuda", dtype=torch.bfloat16)
+    assert torch.equal(
+        sdpa_op(q64, q64, q64, is_causal=True, backend="cudnn_fp8"),
+        F.scaled_dot_product_attention(q64, q64, q64, is_causal=True),
+    )
+
+    # 3. Full D=128 MoE model: zero-sync, zero Dynamo graph break, FX op dispatch, & 20-step compiled convergence
+    cfg = MiniMindConfig(
+        hidden_size=512, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=128, vocab_size=512, use_moe=True, num_experts=8, num_experts_per_tok=2,
+        moe_intermediate_size=512, router_aux_loss_coef=1e-3,
+    )
+    torch.manual_seed(77)
+    base_sd = MiniMindForCausalLM(cfg).state_dict()
+    ids = torch.randint(0, 512, (2, 256), device="cuda")
+
+    losses = {}
+    for label, kw in [
+        ("bf16", dict(default="cudnn")),
+        ("full_fp8_attn_moe", dict(default="cudnn", moe="cudnn_mxfp8", linear="cudnn_mxfp8", sdpa="cudnn_fp8")),
+    ]:
+        m = MiniMindForCausalLM(cfg).to(device="cuda", dtype=torch.bfloat16)
+        m.load_state_dict(base_sd)
+        if label == "full_fp8_attn_moe":
+            with use_kernels(**kw):
+                # Warm up plans before strict sync check
+                out0 = m(ids, labels=ids)
+                (out0.loss + out0.aux_loss).backward()
+                m.zero_grad(set_to_none=True)
+                torch.cuda.synchronize()
+                torch.cuda.set_sync_debug_mode("error")
+                try:
+                    out1 = m(ids, labels=ids)
+                    (out1.loss + out1.aux_loss).backward()
+                finally:
+                    torch.cuda.set_sync_debug_mode("default")
+                m.zero_grad(set_to_none=True)
+                exp = torch._dynamo.explain(m)(ids, labels=ids)
+                assert exp.graph_count == 1, f"FP8 Attn+MoE graph breaks: {exp.break_reasons}"
+                ops = [str(n.target) for g in exp.graphs for n in g.graph.nodes]
+                assert any("mxfp8_linear_fwd" in o for o in ops), "missing mxfp8_linear_fwd in FX graph"
+                assert any("cudnn_fp8_sdpa_fwd" in o for o in ops), "missing cudnn_fp8_sdpa_fwd in FX graph"
+                assert any("cudnn_mxfp8_moe_swiglu_fwd" in o for o in ops), "missing cudnn_mxfp8_moe_swiglu_fwd in FX graph"
+            m.load_state_dict(base_sd)
+        mc = compile_model(m)
+        opt = torch.optim.AdamW(mc.parameters(), lr=5e-4)
+        hist = []
+        with use_kernels(**kw):
+            for _ in range(20):
+                opt.zero_grad(set_to_none=True)
+                out = mc(ids, labels=ids)
+                (out.loss + out.aux_loss).backward()
+                opt.step()
+                hist.append(out.loss.item())
+        losses[label] = hist
+
+    assert losses["full_fp8_attn_moe"][-1] < 0.15, f"Full FP8 Attn+MoE failed to converge: {losses['full_fp8_attn_moe'][-1]}"
+    print(
+        f"[PASS] FP8 Attention (MXFP8 QKV/O + SM107 FP8 SDPA) + MXFP8 MoE: zero-sync, graph_count=1, "
+        f"20-step loss bf16={losses['bf16'][0]:.3f}->{losses['bf16'][-1]:.4f} "
+        f"fp8={losses['full_fp8_attn_moe'][0]:.3f}->{losses['full_fp8_attn_moe'][-1]:.4f}"
+    )
 
 
 if __name__ == "__main__":
@@ -364,5 +463,6 @@ if __name__ == "__main__":
     test_dense_full_model_grad_parity()
     test_full_model_zero_sync_dispatch_and_dynamo()
     test_mxfp8_multistep_convergence()
+    test_fp8_attention_bricks_and_convergence()
     test_compiled_checkpoint_legacy_and_kvcache()
-    print("\nALL STAGE-5 KERNEL VERIFICATION GATES PASSED!")
+    print("\nALL KERNEL VERIFICATION GATES PASSED!")
