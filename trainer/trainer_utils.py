@@ -17,6 +17,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
 from model.model_minimind import MiniMindForCausalLM
+from model.kernels import get_kernel_config
 
 
 # ======== 模型状态与编译辅助 ========
@@ -44,6 +45,8 @@ def get_model_params(model, config):
     n_active = getattr(config, 'num_experts_per_tok', 0)
     n_shared = getattr(config, 'n_shared_experts', 0)
     expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.experts.0.' in n) / 1e6
+    if expert == 0 and n_routed > 0:
+        expert = sum(p.numel() for n, p in model.named_parameters() if n.endswith(('mlp.gate_up_proj', 'mlp.down_proj'))) / (n_routed * 1e6)
     shared_expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.shared_experts.0.' in n) / 1e6
     base = total - (expert * n_routed) - (shared_expert * n_shared)
     active = base + (expert * n_active) + (shared_expert * n_shared)
@@ -169,6 +172,8 @@ def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', sav
 
     get_model_params(model, lm_config)
     Logger(f'Trainable Params: {sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6:.3f}M')
+    kcfg = get_kernel_config()
+    Logger(f'Kernel Backends: rmsnorm={kcfg.rmsnorm}, qk_rope={kcfg.qk_rope}, moe={kcfg.moe}')
     return model.to(device), tokenizer
 
 

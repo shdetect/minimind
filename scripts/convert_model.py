@@ -71,13 +71,28 @@ def convert_torch2transformers(torch_path, transformers_path, dtype=torch.float1
             norm_topk_prob=lm_config.norm_topk_prob
         )
         qwen_model = Qwen3MoeForCausalLM(qwen_config)
-        # ======= transformers-5.0的兼容低版本写法 =======
+        is_fused = any(k.endswith('.mlp.gate_up_proj') for k in state_dict)
         if int(transformers.__version__.split('.')[0]) >= 5:
-            new_sd = {k: v for k, v in state_dict.items() if 'experts.' not in k or 'gate.weight' in k}
+            new_sd = {k: v for k, v in state_dict.items() if ('experts.' not in k and not k.endswith(('.mlp.gate_up_proj', '.mlp.down_proj'))) or 'gate.weight' in k}
             for l in range(lm_config.num_hidden_layers):
-                p = f'model.layers.{l}.mlp.experts'
-                new_sd[f'{p}.gate_up_proj'] = torch.cat([torch.stack([state_dict[f'{p}.{e}.gate_proj.weight'] for e in range(lm_config.num_experts)]), torch.stack([state_dict[f'{p}.{e}.up_proj.weight'] for e in range(lm_config.num_experts)])], dim=1)
-                new_sd[f'{p}.down_proj'] = torch.stack([state_dict[f'{p}.{e}.down_proj.weight'] for e in range(lm_config.num_experts)])
+                p = f'model.layers.{l}.mlp'
+                if is_fused:
+                    new_sd[f'{p}.experts.gate_up_proj'] = state_dict[f'{p}.gate_up_proj']
+                    new_sd[f'{p}.experts.down_proj'] = state_dict[f'{p}.down_proj']
+                else:
+                    new_sd[f'{p}.experts.gate_up_proj'] = torch.cat([torch.stack([state_dict[f'{p}.experts.{e}.gate_proj.weight'] for e in range(lm_config.num_experts)]), torch.stack([state_dict[f'{p}.experts.{e}.up_proj.weight'] for e in range(lm_config.num_experts)])], dim=1)
+                    new_sd[f'{p}.experts.down_proj'] = torch.stack([state_dict[f'{p}.experts.{e}.down_proj.weight'] for e in range(lm_config.num_experts)])
+            state_dict = new_sd
+        elif is_fused:
+            new_sd = {k: v for k, v in state_dict.items() if not k.endswith(('.mlp.gate_up_proj', '.mlp.down_proj'))}
+            for l in range(lm_config.num_hidden_layers):
+                p = f'model.layers.{l}.mlp'
+                gate_all, up_all = state_dict[f'{p}.gate_up_proj'].chunk(2, dim=1)
+                down_all = state_dict[f'{p}.down_proj']
+                for e in range(lm_config.num_experts):
+                    new_sd[f'{p}.experts.{e}.gate_proj.weight'] = gate_all[e]
+                    new_sd[f'{p}.experts.{e}.up_proj.weight'] = up_all[e]
+                    new_sd[f'{p}.experts.{e}.down_proj.weight'] = down_all[e]
             state_dict = new_sd
 
     qwen_model.load_state_dict(state_dict, strict=True)
