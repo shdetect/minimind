@@ -3,7 +3,7 @@ from torch import nn
 from transformers.activations import ACT2FN
 from transformers import PreTrainedModel, GenerationMixin, PretrainedConfig
 from transformers.modeling_outputs import MoeCausalLMOutputWithPast
-from .kernels import fused_linear_cross_entropy, get_kernel_config, linear_op, moe_dispatch_mlp, qk_norm_rope, qkv_proj_qk_norm_rope, rms_norm, sdpa_op
+from .kernels import build_doc_causal_mask, fused_linear_cross_entropy, get_kernel_config, linear_op, moe_dispatch_mlp, qk_norm_rope, qkv_proj_qk_norm_rope, rms_norm, sdpa_op
 
 MOE_ARCH_PRESETS = {
     "plan3": {"num_attention_heads": 16, "num_key_value_heads": 4, "num_experts": 16, "num_experts_per_tok": 4, "moe_intermediate_size": 768, "router_aux_loss_coef": 1e-3},
@@ -18,6 +18,8 @@ class MiniMindConfig(PretrainedConfig):
     def __init__(self, hidden_size=768, num_hidden_layers=8, use_moe=False, **kwargs):
         preset = MOE_ARCH_PRESETS.get(os.environ.get("MINIMIND_MOE_PRESET", ""), {}) if use_moe else {}
         for k, v in preset.items():
+            if k == "router_aux_loss_coef" and kwargs.get("aux_loss_free", False):
+                continue
             kwargs.setdefault(k, v)
         super().__init__(**kwargs)
         self.hidden_size = hidden_size
@@ -51,7 +53,15 @@ class MiniMindConfig(PretrainedConfig):
         self.num_experts_per_tok = kwargs.get("num_experts_per_tok", 1)
         self.moe_intermediate_size = kwargs.get("moe_intermediate_size", self.intermediate_size)
         self.norm_topk_prob = kwargs.get("norm_topk_prob", True)
-        self.router_aux_loss_coef = kwargs.get("router_aux_loss_coef", 5e-4)
+        self.num_shared_experts = kwargs.get("num_shared_experts", kwargs.get("n_shared_experts", 0))
+        self.shared_expert_intermediate_size = kwargs.get("shared_expert_intermediate_size", None)
+        self.aux_loss_free = kwargs.get("aux_loss_free", False)
+        self.router_bias_update_speed = kwargs.get("router_bias_update_speed", 1e-2)
+        self.router_scoring_func = kwargs.get("router_scoring_func", "sigmoid" if self.aux_loss_free else "softmax")
+        self.router_aux_loss_coef = kwargs.get("router_aux_loss_coef", 0.0 if self.aux_loss_free else 5e-4)
+        ### Multi-Token Prediction (DeepSeek-V3 style, training-only; 0 = disabled)
+        self.num_mtp_layers = kwargs.get("num_mtp_layers", 0)
+        self.mtp_loss_weight = kwargs.get("mtp_loss_weight", 0.3)
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏
 #                                     MiniMind Model
@@ -117,7 +127,7 @@ class Attention(nn.Module):
         self.dropout = config.dropout
         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention') and config.flash_attn
 
-    def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+    def forward(self, x, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None, doc_mask=None):
         bsz, seq_len, _ = x.shape
         cos, sin = position_embeddings
         xq, xk, xv = qkv_proj_qk_norm_rope(
@@ -138,7 +148,17 @@ class Attention(nn.Module):
             xk = torch.cat([past_key_value[0], xk], dim=1)
             xv = torch.cat([past_key_value[1], xv], dim=1)
         past_kv = (xk, xv) if use_cache else None
-        if self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
+        if doc_mask is not None and past_key_value is None and seq_len > 1:
+            is_tensor_mask = isinstance(doc_mask, torch.Tensor)
+            output = sdpa_op(
+                xq.transpose(1, 2), xk.transpose(1, 2), xv.transpose(1, 2),
+                dropout_p=self.dropout if self.training else 0.0,
+                is_causal=False,
+                enable_gqa=(self.n_rep > 1),
+                block_mask=None if is_tensor_mask else doc_mask,
+                attn_mask=doc_mask if is_tensor_mask else None,
+            )
+        elif self.flash and (seq_len > 1) and (not self.is_causal or past_key_value is None) and (attention_mask is None or torch.all(attention_mask == 1)):
             output = sdpa_op(
                 xq.transpose(1, 2), xk.transpose(1, 2), xv.transpose(1, 2),
                 dropout_p=self.dropout if self.training else 0.0,
@@ -178,6 +198,14 @@ class MOEFeedForward(nn.Module):
         nn.init.normal_(self.gate_up_proj, mean=0.0, std=std)
         nn.init.normal_(self.down_proj, mean=0.0, std=std)
         self.act_fn = ACT2FN[config.hidden_act]
+        if config.num_shared_experts > 0:
+            shared_inter = config.shared_expert_intermediate_size or (config.num_shared_experts * config.moe_intermediate_size)
+            self.shared_expert = FeedForward(config, intermediate_size=shared_inter)
+        else:
+            self.shared_expert = None
+        if config.aux_loss_free:
+            self.register_buffer("e_score_correction_bias", torch.zeros(config.num_experts, dtype=torch.float32))
+            self.register_buffer("_expert_load_accum", torch.zeros(config.num_experts, dtype=torch.float32), persistent=False)
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
         # Accept legacy per-expert checkpoints (experts.{e}.{gate_proj,up_proj,down_proj}.weight)
@@ -193,24 +221,38 @@ class MOEFeedForward(nn.Module):
     def forward(self, x):
         batch_size, seq_len, hidden_dim = x.shape
         x_flat = x.view(-1, hidden_dim)
-        scores = F.softmax(self.gate(x_flat), dim=-1, dtype=torch.float32)
-        topk_weight, topk_idx = torch.topk(scores, k=self.config.num_experts_per_tok, dim=-1, sorted=False)
+        logits = self.gate(x_flat).float()
+        scores = torch.sigmoid(logits) if self.config.router_scoring_func == "sigmoid" else F.softmax(logits, dim=-1)
+        if self.config.aux_loss_free:
+            # Dynamic bias shifts top-k selection only, leaving gating weights unbiased (DeepSeek-V3).
+            topk_idx = torch.topk(scores + self.e_score_correction_bias.unsqueeze(0), k=self.config.num_experts_per_tok, dim=-1, sorted=False).indices
+            topk_weight = scores.gather(1, topk_idx)
+        else:
+            topk_weight, topk_idx = torch.topk(scores, k=self.config.num_experts_per_tok, dim=-1, sorted=False)
         if self.config.norm_topk_prob:
             if self.config.num_experts_per_tok > 1:
                 topk_weight = topk_weight / (topk_weight.sum(dim=-1, keepdim=True) + 1e-20)
             else:
-                top1 = torch.topk(F.softmax(self.gate(x_flat.detach()), dim=-1, dtype=torch.float32), k=1, dim=-1, sorted=False)[0]
+                gate_logits = self.gate(x_flat.detach()).float()
+                gate_scores = torch.sigmoid(gate_logits) if self.config.router_scoring_func == "sigmoid" else F.softmax(gate_logits, dim=-1)
+                top1 = gate_scores.gather(1, topk_idx)
                 topk_weight = top1 - top1.detach() + 1.0 # k=1: 1.0 forward on purpose, gradient via straight-through
         y, counts = moe_dispatch_mlp(
             x_flat, topk_idx, topk_weight,
             self.gate_up_proj, self.down_proj, self.act_fn, self.config.num_experts,
         )
+        if self.training and self.config.aux_loss_free:
+            with torch.no_grad():
+                self._expert_load_accum.add_(counts.to(self._expert_load_accum.dtype))
         if self.training and self.config.router_aux_loss_coef > 0:
             load = counts.float() / topk_idx.numel()
             self.aux_loss = (load * scores.mean(0)).sum() * self.config.num_experts * self.config.router_aux_loss_coef
         else:
             self.aux_loss = scores.new_zeros(1).squeeze()
-        return y.view(batch_size, seq_len, hidden_dim)
+        y_out = y.view(batch_size, seq_len, hidden_dim)
+        if self.shared_expert is not None:
+            y_out = y_out + self.shared_expert(x)
+        return y_out
 
 class MiniMindBlock(nn.Module):
     def __init__(self, layer_id: int, config: MiniMindConfig):
@@ -220,15 +262,29 @@ class MiniMindBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = FeedForward(config) if not config.use_moe else MOEFeedForward(config)
 
-    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None):
+    def forward(self, hidden_states, position_embeddings, past_key_value=None, use_cache=False, attention_mask=None, doc_mask=None):
         residual = hidden_states
         hidden_states, present_key_value = self.self_attn(
             self.input_layernorm(hidden_states), position_embeddings,
-            past_key_value, use_cache, attention_mask
+            past_key_value, use_cache, attention_mask, doc_mask=doc_mask
         )
         hidden_states += residual
         hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
         return hidden_states, present_key_value
+
+class MTPModule(nn.Module):
+    def __init__(self, layer_id: int, config: MiniMindConfig):
+        super().__init__()
+        self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
+        self.block = MiniMindBlock(layer_id, config)
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def forward(self, hidden_states, next_embeds, position_embeddings, attention_mask=None, doc_mask=None):
+        h = linear_op(torch.cat((self.hnorm(hidden_states), self.enorm(next_embeds)), dim=-1), self.eh_proj.weight)
+        h, _ = self.block(h, position_embeddings, attention_mask=attention_mask, doc_mask=doc_mask)
+        return self.norm(h)
 
 class MiniMindModel(nn.Module):
     def __init__(self, config: MiniMindConfig):
@@ -243,8 +299,9 @@ class MiniMindModel(nn.Module):
         self.register_buffer("freqs_cos", freqs_cos, persistent=False)
         self.register_buffer("freqs_sin", freqs_sin, persistent=False)
         self._rope_verified = freqs_cos.device.type != "meta"
+        self._step_ctx = None
 
-    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, **kwargs):
+    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, doc_ids=None, **kwargs):
         batch_size, seq_length = input_ids.shape
         if hasattr(past_key_values, 'layers'): past_key_values = None
         past_key_values = past_key_values or [None] * len(self.layers)
@@ -256,7 +313,19 @@ class MiniMindModel(nn.Module):
                 freqs_cos, freqs_sin = precompute_freqs_cis(dim=self.config.head_dim, end=self.config.max_position_embeddings, rope_base=self.config.rope_theta, rope_scaling=self.config.rope_scaling)
                 self.freqs_cos, self.freqs_sin = freqs_cos.to(hidden_states.device), freqs_sin.to(hidden_states.device)
             self._rope_verified = True
-        position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
+        doc_mask = None
+        if doc_ids is not None and start_pos == 0:
+            # Reset RoPE positions at every packed document boundary so packed docs match single-doc geometry.
+            is_start = torch.ones_like(doc_ids, dtype=torch.bool)
+            is_start[:, 1:] = doc_ids[:, 1:] != doc_ids[:, :-1]
+            idx = torch.arange(seq_length, device=doc_ids.device).unsqueeze(0).expand_as(doc_ids)
+            position_ids = idx - torch.where(is_start, idx, 0).cummax(dim=-1).values
+            position_embeddings = (self.freqs_cos[position_ids], self.freqs_sin[position_ids])
+            if seq_length > 1:
+                doc_mask = build_doc_causal_mask(doc_ids, use_flex=self.config.flash_attn and (self.config.dropout == 0.0 or not self.training))
+        else:
+            position_embeddings = (self.freqs_cos[start_pos:start_pos + seq_length], self.freqs_sin[start_pos:start_pos + seq_length])
+        self._step_ctx = (position_embeddings, doc_mask)
         presents = []
         for layer, past_key_value in zip(self.layers, past_key_values):
             hidden_states, present = layer(
@@ -264,7 +333,8 @@ class MiniMindModel(nn.Module):
                 position_embeddings,
                 past_key_value=past_key_value,
                 use_cache=use_cache,
-                attention_mask=attention_mask
+                attention_mask=attention_mask,
+                doc_mask=doc_mask
             )
             presents.append(present)
         hidden_states = self.norm(hidden_states)
@@ -280,20 +350,67 @@ class MiniMindForCausalLM(PreTrainedModel, GenerationMixin):
         self.model = MiniMindModel(self.config)
         self.lm_head = nn.Linear(self.config.hidden_size, self.config.vocab_size, bias=False)
         if self.config.tie_word_embeddings: self.model.embed_tokens.weight = self.lm_head.weight
+        self.mtp_layers = nn.ModuleList([
+            MTPModule(self.config.num_hidden_layers + k, self.config)
+            for k in range(self.config.num_mtp_layers)
+        ]) if self.config.num_mtp_layers > 0 else None
         self.post_init()
 
-    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, **kwargs):
-        hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, **kwargs)
-        if labels is not None and logits_to_keep == 0 and get_kernel_config().ce != "eager" and not kwargs.get("return_logits", False):
+    def _compute_mtp_loss(self, hidden_states, input_ids, labels, attention_mask, doc_ids, pos_emb, doc_mask, use_fused_ce):
+        h_mtp = hidden_states
+        mtp_loss_sum = hidden_states.new_zeros((), dtype=torch.float32)
+        mtp_aux = hidden_states.new_zeros((), dtype=torch.float32)
+        seq_len = input_ids.shape[1]
+        for k, mtp in enumerate(self.mtp_layers, start=1):
+            # Keep fixed (B, S, H) shape so MTP reuses pos_emb & doc_mask; pad tail targets with -100.
+            next_ids = F.pad(input_ids[:, k:], (0, min(k, seq_len)), value=0)[:, :seq_len]
+            next_embeds = self.model.dropout(self.model.embed_tokens(next_ids))
+            h_mtp = mtp(h_mtp, next_embeds, pos_emb, attention_mask=attention_mask, doc_mask=doc_mask)
+            if seq_len > 1 + k:
+                tgt = labels[:, 1 + k:]
+                if doc_ids is not None:
+                    tgt = tgt.masked_fill(doc_ids[:, :-(1 + k)] != doc_ids[:, (1 + k):], -100)
+                mtp_labels = F.pad(tgt, (0, k), value=-100)
+            else:
+                mtp_labels = labels[:, 1:].new_full(labels[:, 1:].shape, -100)
+            if use_fused_ce:
+                loss_k = fused_linear_cross_entropy(h_mtp[..., :-1, :], self.lm_head.weight, mtp_labels, ignore_index=-100)
+            else:
+                logits_k = self.lm_head(h_mtp[..., :-1, :])
+                loss_k = F.cross_entropy(
+                    logits_k.reshape(-1, logits_k.size(-1)), mtp_labels.reshape(-1),
+                    ignore_index=-100, reduction='sum',
+                ) / (mtp_labels != -100).sum().clamp(min=1)
+            mtp_loss_sum = mtp_loss_sum + loss_k
+            if isinstance(mtp.block.mlp, MOEFeedForward):
+                mtp_aux = mtp_aux + mtp.block.mlp.aux_loss
+        return mtp_loss_sum / len(self.mtp_layers), mtp_aux
+
+    def forward(self, input_ids, attention_mask=None, past_key_values=None, use_cache=False, logits_to_keep=0, labels=None, doc_ids=None, **kwargs):
+        hidden_states, past_key_values, aux_loss = self.model(input_ids, attention_mask, past_key_values, use_cache, doc_ids=doc_ids, **kwargs)
+        pos_emb, doc_mask = self.model._step_ctx
+        self.model._step_ctx = None
+        use_fused_ce = labels is not None and logits_to_keep == 0 and get_kernel_config().ce != "eager" and not kwargs.get("return_logits", False)
+        if use_fused_ce:
             loss = fused_linear_cross_entropy(hidden_states[..., :-1, :], self.lm_head.weight, labels[..., 1:], ignore_index=-100)
-            return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=None, past_key_values=past_key_values, hidden_states=hidden_states)
-        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        logits = self.lm_head(hidden_states[:, slice_indices, :])
-        loss = None
-        if labels is not None:
-            x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
-            loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
-        return MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
+            logits = None
+        else:
+            slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+            logits = self.lm_head(hidden_states[:, slice_indices, :])
+            loss = None
+            if labels is not None:
+                x, y = logits[..., :-1, :].contiguous(), labels[..., 1:].contiguous()
+                loss = F.cross_entropy(x.view(-1, x.size(-1)), y.view(-1), ignore_index=-100)
+        mtp_loss = None
+        if self.training and self.mtp_layers is not None and labels is not None:
+            mtp_loss, mtp_aux = self._compute_mtp_loss(
+                hidden_states, input_ids, labels, attention_mask, doc_ids, pos_emb, doc_mask, use_fused_ce
+            )
+            loss = loss + self.config.mtp_loss_weight * mtp_loss
+            aux_loss = aux_loss + mtp_aux
+        out = MoeCausalLMOutputWithPast(loss=loss, aux_loss=aux_loss, logits=logits, past_key_values=past_key_values, hidden_states=hidden_states)
+        out.mtp_loss = mtp_loss
+        return out
     
     # https://github.com/jingyaogong/minimind/discussions/611
     @torch.inference_mode()

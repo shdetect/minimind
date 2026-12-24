@@ -16,22 +16,31 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from model.model_minimind import MiniMindConfig
 from dataset.lm_dataset import PretrainDataset, PackedPretrainDataset
-from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype, clean_state_dict, compile_model
+from trainer.trainer_utils import get_lr, Logger, is_main_process, lm_checkpoint, init_distributed_mode, setup_seed, init_model, SkipBatchSampler, resolve_dtype, clean_state_dict, compile_model, build_optimizer, update_moe_router_bias
 
 warnings.filterwarnings('ignore')
 
 
 def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
     start_time = time.time()
+    use_doc_mask = bool(args.intra_doc_mask)
     for step, (input_ids, labels) in enumerate(loader, start=start_step + 1):
         input_ids = input_ids.to(args.device, non_blocking=True)
         labels = labels.to(args.device, non_blocking=True)
-        lr = get_lr(epoch * iters + step, args.epochs * iters, args.learning_rate, args.warmup_ratio)
+        doc_ids = PackedPretrainDataset.compute_doc_ids(input_ids, lm_config.bos_token_id) if use_doc_mask else None
+        lr = get_lr(
+            epoch * iters + step,
+            args.epochs * iters,
+            args.learning_rate,
+            args.warmup_ratio,
+            schedule=args.lr_schedule,
+            decay_ratio=args.decay_ratio,
+        )
         for param_group in optimizer.param_groups:
             param_group['lr'] = lr
 
         with autocast_ctx:
-            res = model(input_ids, labels=labels)
+            res = model(input_ids, labels=labels, doc_ids=doc_ids)
             loss = res.loss + res.aux_loss
             loss = loss / args.accumulation_steps
 
@@ -43,6 +52,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
 
             scaler.step(optimizer)
             scaler.update()
+            update_moe_router_bias(model)
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -50,11 +60,13 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             spend_time = time.time() - start_time
             current_loss = loss.item() * args.accumulation_steps
             current_aux_loss = res.aux_loss.item() if res.aux_loss is not None else 0.0
-            current_logits_loss = current_loss - current_aux_loss
+            current_mtp_loss = res.mtp_loss.item() if getattr(res, 'mtp_loss', None) is not None else 0.0
+            current_logits_loss = current_loss - current_aux_loss - lm_config.mtp_loss_weight * current_mtp_loss
             current_lr = optimizer.param_groups[-1]['lr']
             eta_min = spend_time / max(step - start_step, 1) * (iters - step) // 60
-            Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
-            if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "learning_rate": current_lr, "epoch_time": eta_min})
+            mtp_str = f', mtp_loss: {current_mtp_loss:.4f}' if lm_config.num_mtp_layers > 0 else ''
+            Logger(f'Epoch:[{epoch + 1}/{args.epochs}]({step}/{iters}), loss: {current_loss:.4f}, logits_loss: {current_logits_loss:.4f}, aux_loss: {current_aux_loss:.4f}{mtp_str}, lr: {current_lr:.8f}, epoch_time: {eta_min:.1f}min')
+            if wandb: wandb.log({"loss": current_loss, "logits_loss": current_logits_loss, "aux_loss": current_aux_loss, "mtp_loss": current_mtp_loss, "learning_rate": current_lr, "epoch_time": eta_min})
 
         if (step % args.save_interval == 0 or step == iters) and is_main_process():
             model.eval()
@@ -66,7 +78,7 @@ def train_epoch(epoch, loader, iters, start_step=0, wandb=None):
             model.train()
             del state_dict
 
-        del input_ids, labels, res, loss
+        del input_ids, labels, doc_ids, res, loss
 
 
 if __name__ == "__main__":
@@ -76,7 +88,12 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=2, help="训练轮数")
     parser.add_argument("--batch_size", type=int, default=32, help="batch size")
     parser.add_argument("--learning_rate", type=float, default=5e-4, help="初始学习率")
-    parser.add_argument("--warmup_ratio", type=float, default=0.0, help="线性warmup占总步数比例，0为关闭")
+    parser.add_argument("--warmup_ratio", type=float, default=0.01, help="线性warmup占总步数比例，0为关闭")
+    parser.add_argument("--lr_schedule", type=str, default="wsd", choices=["cosine", "wsd"], help="学习率调度策略")
+    parser.add_argument("--decay_ratio", type=float, default=0.15, help="WSD调度末期退火比例")
+    parser.add_argument("--weight_decay", type=float, default=0.1, help="AdamW权重衰减（仅作用于2D+矩阵参数）")
+    parser.add_argument("--beta1", type=float, default=0.9, help="AdamW beta1")
+    parser.add_argument("--beta2", type=float, default=0.95, help="AdamW beta2")
     parser.add_argument("--device", type=str, default="cuda:0" if torch.cuda.is_available() else "cpu", help="训练设备")
     parser.add_argument("--dtype", type=str, default="bfloat16", help="混合精度类型")
     parser.add_argument("--num_workers", type=int, default=0 if os.name == 'nt' else 8, help="数据加载线程数")
@@ -88,6 +105,12 @@ if __name__ == "__main__":
     parser.add_argument('--num_hidden_layers', default=8, type=int, help="隐藏层数量")
     parser.add_argument('--max_seq_len', default=340, type=int, help="训练的最大截断长度（中文1token≈1.5~1.7字符）")
     parser.add_argument('--use_moe', default=0, type=int, choices=[0, 1], help="是否使用MoE架构（0=否，1=是）")
+    parser.add_argument('--num_shared_experts', default=0, type=int, help="MoE常驻共享专家数（0=关闭）")
+    parser.add_argument('--aux_loss_free', default=0, type=int, choices=[0, 1], help="是否启用Aux-Loss-Free动态Bias负载均衡")
+    parser.add_argument('--router_bias_update_speed', default=1e-2, type=float, help="Aux-Loss-Free动态Bias更新步长gamma")
+    parser.add_argument('--num_mtp_layers', default=0, type=int, help="Multi-Token Prediction深度（0=关闭）")
+    parser.add_argument('--mtp_loss_weight', default=0.3, type=float, help="MTP损失权重")
+    parser.add_argument('--intra_doc_mask', default=0, type=int, choices=[0, 1], help="Packed预训练启用文档隔离因果掩码与RoPE重置")
     parser.add_argument('--seed', default=42, type=int, help="随机种子（DDP下每个rank为seed+rank，每轮为seed+epoch）")
     parser.add_argument("--data_path", type=str, default="../dataset/pretrain_t2t_mini.jsonl", help="预训练数据路径")
     parser.add_argument('--from_weight', default='none', type=str, help="基于哪个权重训练，为none则从头开始")
@@ -104,7 +127,16 @@ if __name__ == "__main__":
     
     # ========== 2. 配置目录、模型参数、检查ckp ==========
     os.makedirs(args.save_dir, exist_ok=True)
-    lm_config = MiniMindConfig(hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers, use_moe=bool(args.use_moe))
+    lm_config = MiniMindConfig(
+        hidden_size=args.hidden_size,
+        num_hidden_layers=args.num_hidden_layers,
+        use_moe=bool(args.use_moe),
+        num_shared_experts=args.num_shared_experts,
+        aux_loss_free=bool(args.aux_loss_free),
+        router_bias_update_speed=args.router_bias_update_speed,
+        num_mtp_layers=args.num_mtp_layers,
+        mtp_loss_weight=args.mtp_loss_weight,
+    )
     ckp_data = lm_checkpoint(lm_config, weight=args.save_weight, save_dir='../checkpoints') if args.from_resume==1 else None
     
     # ========== 3. 设置混合精度 ==========
@@ -131,7 +163,7 @@ if __name__ == "__main__":
         train_ds = PretrainDataset(args.data_path, tokenizer, max_length=args.max_seq_len)
     train_sampler = DistributedSampler(train_ds) if dist.is_initialized() else None
     scaler = torch.cuda.amp.GradScaler(enabled=(args.dtype == 'float16'))
-    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate, fused=(device_type == "cuda"))
+    optimizer = build_optimizer(model, lr=args.learning_rate, weight_decay=args.weight_decay, betas=(args.beta1, args.beta2), fused=(device_type == "cuda"))
     
     # ========== 6. 从ckp恢复状态 ==========
     start_epoch, start_step = 0, 0

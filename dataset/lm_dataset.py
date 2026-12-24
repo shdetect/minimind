@@ -99,6 +99,11 @@ class PackedPretrainDataset(Dataset):
             labels[input_ids == self.bos_token_id] = -100
         return input_ids, labels
 
+    @staticmethod
+    def compute_doc_ids(input_ids: torch.Tensor, bos_token_id: int) -> torch.Tensor:
+        """Compute monotonically non-decreasing per-document IDs on any device from packed ``<bos>`` markers."""
+        return (input_ids == bos_token_id).cumsum(dim=-1)
+
 
 class SFTDataset(Dataset):
     def __init__(self, jsonl_path, tokenizer, max_length=1024):

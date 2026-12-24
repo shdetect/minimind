@@ -398,6 +398,47 @@ def _backward(ctx, grad_o, *_unused):
 _cudnn_fp8_sdpa_fwd.register_autograd(_backward, setup_context=_setup_ctx)
 
 
+_FLEX_BLOCK_MASK_FN = None
+_FLEX_ATTN_FN = None
+
+
+def _get_flex_ops():
+    global _FLEX_BLOCK_MASK_FN, _FLEX_ATTN_FN
+    if _FLEX_ATTN_FN is None:
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        def _make_bm(doc_ids: torch.Tensor):
+            def doc_causal(b, h, q_idx, kv_idx):
+                return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+
+            return create_block_mask(
+                doc_causal,
+                B=doc_ids.shape[0],
+                H=None,
+                Q_LEN=doc_ids.shape[1],
+                KV_LEN=doc_ids.shape[1],
+                device=doc_ids.device,
+            )
+
+        _FLEX_BLOCK_MASK_FN = torch.compile(_make_bm)
+        _FLEX_ATTN_FN = (flex_attention, torch.compile(flex_attention))
+    return _FLEX_BLOCK_MASK_FN, _FLEX_ATTN_FN
+
+
+def build_doc_causal_mask(doc_ids: torch.Tensor, *, use_flex: bool = True):
+    """Build an intra-document causal mask (CUDA ``BlockMask`` via FlexAttention, or 4D bool fallback)."""
+    if use_flex and doc_ids.is_cuda:
+        try:
+            make_bm, _ = _get_flex_ops()
+            return make_bm(doc_ids)
+        except Exception:
+            pass
+    s = doc_ids.shape[1]
+    idx = torch.arange(s, device=doc_ids.device)
+    causal = (idx[:, None] >= idx[None, :]).unsqueeze(0)
+    return (causal & (doc_ids[:, :, None] == doc_ids[:, None, :])).unsqueeze(1)
+
+
 def sdpa_op(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -407,8 +448,19 @@ def sdpa_op(
     is_causal: bool = True,
     enable_gqa: bool = False,
     backend: str | None = None,
+    block_mask=None,
+    attn_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Scaled dot-product attention with pluggable SM100+ ``cudnn_fp8`` (D=128) backend."""
+    """Scaled dot-product attention with pluggable SM100+ ``cudnn_fp8`` (D=128) and FlexAttention doc-mask."""
+    if block_mask is not None:
+        # shortcut: cudnn_fp8 SDPA does not yet wire varlen THD cu_seqlens; upgrade when adding FP8 varlen SDPA.
+        _, (raw_flex, compiled_flex) = _get_flex_ops()
+        flex_fn = raw_flex if torch.compiler.is_compiling() else compiled_flex
+        return flex_fn(q, k, v, block_mask=block_mask, enable_gqa=enable_gqa)
+    if attn_mask is not None:
+        return F.scaled_dot_product_attention(
+            q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, enable_gqa=enable_gqa
+        )
     mode = resolve_backend(backend, "sdpa")
     if mode == "cudnn_fp8" and _can_use_fp8_sdpa(q, k, v, dropout_p, is_causal):
         save = bool(torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad))

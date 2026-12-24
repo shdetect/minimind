@@ -16,7 +16,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import Sampler
 from transformers import AutoTokenizer, AutoModel, AutoModelForSequenceClassification
-from model.model_minimind import MiniMindForCausalLM
+from model.model_minimind import MiniMindForCausalLM, MOEFeedForward
 from model.kernels import get_kernel_config
 
 
@@ -35,23 +35,66 @@ def compile_model(model):
     if layers is not None and len(layers) > 0:
         for i in range(len(layers)):
             layers[i] = torch.compile(layers[i])
+        mtp_layers = getattr(model, 'mtp_layers', None)
+        if mtp_layers is not None:
+            for i in range(len(mtp_layers)):
+                mtp_layers[i] = torch.compile(mtp_layers[i])
         return model
     return torch.compile(model)
+
+
+def build_optimizer(model, lr, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8, fused=True):
+    """AdamW with 2D+ matrix weight decay only (norms, biases, embeddings & lm_head excluded)."""
+    decay_params, no_decay_params = [], []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim < 2 or name.endswith(('embed_tokens.weight', 'lm_head.weight')):
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+    groups = [g for g in (
+        {'params': decay_params, 'weight_decay': weight_decay},
+        {'params': no_decay_params, 'weight_decay': 0.0},
+    ) if g['params']]
+    return torch.optim.AdamW(groups, lr=lr, betas=betas, eps=eps, fused=fused)
+
+
+def update_moe_router_bias(model, gamma=None):
+    """DeepSeek-V3 aux-loss-free router bias update synced across DDP ranks with zero CPU sync."""
+    raw = model.module if isinstance(model, DistributedDataParallel) else model
+    raw = getattr(raw, '_orig_mod', raw)
+    moe_modules = [m for m in raw.modules() if isinstance(m, MOEFeedForward) and m.config.aux_loss_free]
+    if not moe_modules:
+        return
+    with torch.no_grad():
+        loads = torch.stack([m._expert_load_accum for m in moe_modules], dim=0)
+        if dist.is_initialized():
+            dist.all_reduce(loads, op=dist.ReduceOp.SUM)
+        mean_load = loads.mean(dim=-1, keepdim=True)
+        active = (loads.sum(dim=-1, keepdim=True) > 0).to(loads.dtype)
+        deltas = active * torch.sign(mean_load - loads)
+        for i, m in enumerate(moe_modules):
+            g = m.config.router_bias_update_speed if gamma is None else gamma
+            if g > 0:
+                m.e_score_correction_bias.add_(deltas[i], alpha=g)
+                m.e_score_correction_bias.sub_(m.e_score_correction_bias.mean())
+            m._expert_load_accum.zero_()
 
 # ======== 模型参数量 ========
 def get_model_params(model, config):
     total = sum(p.numel() for p in model.parameters()) / 1e6
+    mtp_total = sum(p.numel() for n, p in model.named_parameters() if n.startswith('mtp_layers.')) / 1e6
+    backbone = total - mtp_total
     n_routed = getattr(config, 'n_routed_experts', getattr(config, 'num_experts', 0))
     n_active = getattr(config, 'num_experts_per_tok', 0)
-    n_shared = getattr(config, 'n_shared_experts', 0)
-    expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.experts.0.' in n) / 1e6
+    expert = sum(p.numel() for n, p in model.named_parameters() if not n.startswith('mtp_layers.') and 'mlp.experts.0.' in n) / 1e6
     if expert == 0 and n_routed > 0:
-        expert = sum(p.numel() for n, p in model.named_parameters() if n.endswith(('mlp.gate_up_proj', 'mlp.down_proj'))) / (n_routed * 1e6)
-    shared_expert = sum(p.numel() for n, p in model.named_parameters() if 'mlp.shared_experts.0.' in n) / 1e6
-    base = total - (expert * n_routed) - (shared_expert * n_shared)
-    active = base + (expert * n_active) + (shared_expert * n_shared)
-    if active < total: Logger(f'Model Params: {total:.2f}M-A{active:.2f}M')
-    else: Logger(f'Model Params: {total:.2f}M')
+        expert = sum(p.numel() for n, p in model.named_parameters() if not n.startswith('mtp_layers.') and n.endswith(('mlp.gate_up_proj', 'mlp.down_proj'))) / (n_routed * 1e6)
+    active = backbone - expert * max(0, n_routed - n_active)
+    mtp_str = f' (+{mtp_total:.2f}M MTP)' if mtp_total > 0 else ''
+    if active < backbone: Logger(f'Model Params: {backbone:.2f}M-A{active:.2f}M{mtp_str}')
+    else: Logger(f'Model Params: {backbone:.2f}M{mtp_str}')
 
 
 # ======== 主进程判断 ========
@@ -76,13 +119,23 @@ def resolve_dtype(dtype, device):
 
 
 # ======== 学习率 ========
-def get_lr(current_step, total_steps, lr, warmup_ratio=0.0):
+def get_lr(current_step, total_steps, lr, warmup_ratio=0.0, schedule='cosine', decay_ratio=0.15, min_lr_ratio=None):
+    total_steps = max(1, total_steps)
     warmup = max(1, int(warmup_ratio * total_steps)) if warmup_ratio > 0 else 0
     # Training loops pass one-based steps; step 0 is before the first update.
     if warmup > 0 and current_step <= warmup:
         return lr * current_step / warmup
+    if schedule == 'wsd':
+        min_r = 0.0 if min_lr_ratio is None else min_lr_ratio
+        decay = max(1, int(decay_ratio * total_steps)) if decay_ratio > 0 else 0
+        stable_end = max(warmup, total_steps - decay)
+        if decay == 0 or current_step <= stable_end:
+            return lr
+        progress = min(1.0, (current_step - stable_end) / max(1, total_steps - stable_end))
+        return lr * (min_r + 0.5 * (1.0 - min_r) * (1.0 + math.cos(math.pi * progress)))
+    min_r = 0.1 if min_lr_ratio is None else min_lr_ratio
     angle = math.pi * (current_step - warmup) / max(1, total_steps - warmup)
-    return lr * (0.1 + 0.45 * (1 + math.cos(angle)))
+    return lr * (min_r + 0.5 * (1.0 - min_r) * (1.0 + math.cos(angle)))
 
 
 # ======== 分布式初始化 ========

@@ -12,10 +12,11 @@ from .linear_mxfp8 import linear_op
 from .moe_grouped import moe_dispatch_mlp
 from .qk_norm_rope import qk_norm_rope, qkv_proj_qk_norm_rope
 from .rmsnorm import rms_norm
-from .sdpa_fp8 import sdpa_op
+from .sdpa_fp8 import build_doc_causal_mask, sdpa_op
 
 __all__ = [
     "KernelConfig",
+    "build_doc_causal_mask",
     "fused_linear_cross_entropy",
     "get_kernel_config",
     "is_cudnn_cutedsl_available",
