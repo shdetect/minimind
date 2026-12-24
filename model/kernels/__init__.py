@@ -1,7 +1,8 @@
 """Pluggable operator backends (LEGO bricks) for MiniMind.
 
 Swap any brick globally via ``MINIMIND_KERNELS=auto|cudnn|torch|eager``, per operator via
-``MINIMIND_{RMSNORM,QK_ROPE,MOE,CE}_BACKEND``, or scoped via ``use_kernels(...)``.
+``MINIMIND_{RMSNORM,QK_ROPE,MOE,CE}_BACKEND`` (MoE also supports ``cudnn_mxfp8`` on SM100+),
+or scoped via ``use_kernels(...)``.
 """
 
 from ._cudnn_loader import is_cudnn_cutedsl_available

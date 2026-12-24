@@ -1,4 +1,4 @@
-"""MoE Grouped-GEMM + SwiGLU LEGO brick: ``cudnn`` (CuTeDSL SM100+) / ``torch`` / ``eager``."""
+"""MoE Grouped-GEMM + SwiGLU LEGO brick: ``cudnn`` / ``cudnn_mxfp8`` (CuTeDSL SM100+) / ``torch`` / ``eager``."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 from ._cudnn_loader import ensure_cudnn_loaded, is_cudnn_cutedsl_available
 from .config import resolve_backend
+from .moe_mxfp8 import _cudnn_mxfp8_moe_swiglu_fwd, can_use_cudnn_mxfp8
 
 _ALIGN = 256
 _MIN_CUDNN_ROUTED_ROWS = 256
@@ -502,6 +503,21 @@ def _cudnn_moe_dispatch(
     return y.to(x_flat.dtype), counts
 
 
+def _cudnn_mxfp8_moe_dispatch(
+    x_flat: torch.Tensor,
+    topk_idx: torch.Tensor,
+    topk_weight: torch.Tensor,
+    gate_up_proj: torch.Tensor,
+    down_proj: torch.Tensor,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    src_tok, inv_dst, padded_offsets, counts = _build_padded_routing(topk_idx, num_experts)
+    y = _cudnn_mxfp8_moe_swiglu_fwd(
+        x_flat.to(torch.bfloat16), gate_up_proj, down_proj, topk_weight, src_tok, inv_dst, padded_offsets
+    )[0]
+    return y.to(x_flat.dtype), counts
+
+
 def moe_dispatch_mlp(
     x_flat: torch.Tensor,
     topk_idx: torch.Tensor,
@@ -513,10 +529,14 @@ def moe_dispatch_mlp(
     *,
     backend: str | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Dispatch tokens through expert SwiGLU MLP with swappable backend (``auto`` / ``cudnn`` / ``torch`` / ``eager``)."""
+    """Dispatch tokens through expert SwiGLU MLP with swappable backend (``auto`` / ``cudnn`` / ``cudnn_mxfp8`` / ``torch`` / ``eager``)."""
     mode = resolve_backend(backend, "moe")
     if mode == "eager":
         return _eager_moe_dispatch(x_flat, topk_idx, topk_weight, gate_up_proj, down_proj, act_fn, num_experts)
+    if mode == "cudnn_mxfp8":
+        if can_use_cudnn_mxfp8(x_flat, gate_up_proj, down_proj, act_fn, topk_idx.numel(), _compute_dtype(x_flat), _is_silu):
+            return _cudnn_mxfp8_moe_dispatch(x_flat, topk_idx, topk_weight, gate_up_proj, down_proj, num_experts)
+        return _torch_moe_dispatch(x_flat, topk_idx, topk_weight, gate_up_proj, down_proj, act_fn, num_experts)
     if mode in ("auto", "cudnn") and _can_use_cudnn(x_flat, gate_up_proj, down_proj, act_fn, topk_idx.numel()):
         return _cudnn_moe_dispatch(x_flat, topk_idx, topk_weight, gate_up_proj, down_proj, num_experts)
     return _torch_moe_dispatch(x_flat, topk_idx, topk_weight, gate_up_proj, down_proj, act_fn, num_experts)

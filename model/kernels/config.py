@@ -8,11 +8,13 @@ from dataclasses import dataclass, replace
 from typing import Iterator, Literal
 
 BackendName = Literal["auto", "cudnn", "torch", "eager"]
+MoeBackendName = Literal["auto", "cudnn", "cudnn_mxfp8", "torch", "eager"]
 VALID_BACKENDS: tuple[str, ...] = ("auto", "cudnn", "torch", "eager")
+MOE_VALID_BACKENDS: tuple[str, ...] = ("auto", "cudnn", "cudnn_mxfp8", "torch", "eager")
 _OP_VALID: dict[str, tuple[str, ...]] = {
     "rmsnorm": VALID_BACKENDS,
     "qk_rope": VALID_BACKENDS,
-    "moe": VALID_BACKENDS,
+    "moe": MOE_VALID_BACKENDS,
     "ce": VALID_BACKENDS,
 }
 
@@ -34,7 +36,7 @@ class KernelConfig:
 
     rmsnorm: BackendName = "auto"
     qk_rope: BackendName = "auto"
-    moe: BackendName = "auto"
+    moe: MoeBackendName = "auto"
     ce: BackendName = "auto"
 
     @classmethod
@@ -43,7 +45,7 @@ class KernelConfig:
         return cls(
             rmsnorm=_validate("MINIMIND_RMSNORM_BACKEND", os.environ.get("MINIMIND_RMSNORM_BACKEND", base)),
             qk_rope=_validate("MINIMIND_QK_ROPE_BACKEND", os.environ.get("MINIMIND_QK_ROPE_BACKEND", base)),
-            moe=_validate("MINIMIND_MOE_BACKEND", os.environ.get("MINIMIND_MOE_BACKEND", base)),
+            moe=_validate("MINIMIND_MOE_BACKEND", os.environ.get("MINIMIND_MOE_BACKEND", base), valid=MOE_VALID_BACKENDS),
             ce=_validate("MINIMIND_CE_BACKEND", os.environ.get("MINIMIND_CE_BACKEND", base)),
         )
 
@@ -79,7 +81,7 @@ def use_kernels(
     default: BackendName | None = None,
     rmsnorm: BackendName | None = None,
     qk_rope: BackendName | None = None,
-    moe: BackendName | None = None,
+    moe: MoeBackendName | None = None,
     ce: BackendName | None = None,
 ) -> Iterator[KernelConfig]:
     """Temporarily swap any subset of operator backends."""
@@ -93,7 +95,7 @@ def use_kernels(
         cur,
         rmsnorm=_validate("rmsnorm", rmsnorm) if rmsnorm is not None else cur.rmsnorm,
         qk_rope=_validate("qk_rope", qk_rope) if qk_rope is not None else cur.qk_rope,
-        moe=_validate("moe", moe) if moe is not None else cur.moe,
+        moe=_validate("moe", moe, valid=MOE_VALID_BACKENDS) if moe is not None else cur.moe,
         ce=_validate("ce", ce) if ce is not None else cur.ce,
     )
     _ACTIVE_CONFIG = nxt

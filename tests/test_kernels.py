@@ -31,18 +31,18 @@ def _rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
 def test_config_swappability():
     orig = get_kernel_config()
     with use_kernels(default="eager") as c1:
-        assert (c1.rmsnorm, c1.qk_rope, c1.moe) == ("eager", "eager", "eager")
-        with use_kernels(qk_rope="cudnn", moe="torch") as c2:
-            assert (c2.rmsnorm, c2.qk_rope, c2.moe) == ("eager", "cudnn", "torch")
+        assert (c1.rmsnorm, c1.qk_rope, c1.moe, c1.ce) == ("eager", "eager", "eager", "eager")
+        with use_kernels(qk_rope="cudnn", moe="cudnn_mxfp8") as c2:
+            assert (c2.rmsnorm, c2.qk_rope, c2.moe, c2.ce) == ("eager", "cudnn", "cudnn_mxfp8", "eager")
         assert get_kernel_config() == c1
     try:
-        with use_kernels(rmsnorm="invalid_backend"):
+        with use_kernels(rmsnorm="cudnn_mxfp8"):
             pass
-        raise AssertionError("invalid backend should raise ValueError")
+        raise AssertionError("rmsnorm=cudnn_mxfp8 should raise ValueError")
     except ValueError:
         pass
     assert get_kernel_config() == orig
-    print("[PASS] config swappability")
+    print("[PASS] config swappability (incl. moe=cudnn_mxfp8 gate)")
 
 
 def test_rmsnorm_parity():
@@ -107,7 +107,7 @@ def test_moe_imbalanced_and_empty_experts():
     dy = torch.randn_like(x0)
 
     outs = {}
-    for b in ("eager", "torch", "cudnn"):
+    for b in ("eager", "torch", "cudnn", "cudnn_mxfp8"):
         x = x0.clone().requires_grad_(True)
         w1 = w1_0.clone().requires_grad_(True)
         w2 = w2_0.clone().requires_grad_(True)
@@ -123,7 +123,13 @@ def test_moe_imbalanced_and_empty_experts():
     for b in ("torch", "cudnn"):
         errs = [_rel_err(outs[b][i], outs["eager"][i]) for i in range(5)]
         assert max(errs) < 2.5e-2, f"moe {b} errs={errs}"
-    print(f"[PASS] moe imbalanced + empty-expert parity (cudnn={[round(_rel_err(outs['cudnn'][i], outs['eager'][i]), 5) for i in range(5)]})")
+    mxfp8_errs = [_rel_err(outs["cudnn_mxfp8"][i], outs["eager"][i]) for i in range(5)]
+    assert max(mxfp8_errs) < 1.0e-1, f"moe cudnn_mxfp8 errs={mxfp8_errs}"
+    print(
+        f"[PASS] moe imbalanced + empty-expert parity "
+        f"(cudnn={[round(_rel_err(outs['cudnn'][i], outs['eager'][i]), 5) for i in range(5)]}, "
+        f"mxfp8={[round(e, 5) for e in mxfp8_errs]})"
+    )
 
 
 def test_chunked_ce_parity_and_edge_cases():
@@ -207,11 +213,17 @@ def test_full_model_zero_sync_dispatch_and_dynamo():
         inp = torch.randint(0, cfg.vocab_size, (8, 128), device="cuda")
 
         losses = {}
-        for mode in ("eager", "torch", "cudnn"):
+        modes = (
+            ("eager", dict(default="eager")),
+            ("torch", dict(default="torch")),
+            ("cudnn", dict(default="cudnn")),
+            ("cudnn_mxfp8", dict(default="cudnn", moe="cudnn_mxfp8")),
+        )
+        for mode, kw in modes:
             m = MiniMindForCausalLM(cfg).cuda()
             m.load_state_dict(init_sd, strict=True)
-            with use_kernels(default=mode):
-                if mode in ("torch", "cudnn"):
+            with use_kernels(**kw):
+                if mode in ("torch", "cudnn", "cudnn_mxfp8"):
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         r0 = m(inp, labels=inp)
                         (r0.loss + r0.aux_loss).backward()
@@ -230,22 +242,66 @@ def test_full_model_zero_sync_dispatch_and_dynamo():
         for mode in ("torch", "cudnn"):
             assert abs(losses[mode][0] - losses["eager"][0]) < 1.5e-2, f"{preset} {mode} loss mismatch: {losses}"
             assert abs(losses[mode][1] - losses["eager"][1]) < 1e-4, f"{preset} {mode} aux mismatch: {losses}"
+        assert abs(losses["cudnn_mxfp8"][0] - losses["eager"][0]) < 5e-2, f"{preset} mxfp8 loss mismatch: {losses}"
+        assert abs(losses["cudnn_mxfp8"][1] - losses["eager"][1]) < 5e-3, f"{preset} mxfp8 aux mismatch: {losses}"
 
         layer = base.model.layers[0]
         x_in = torch.randn(8, 128, h, device="cuda", dtype=torch.bfloat16)
         pos = (base.model.freqs_cos[:128], base.model.freqs_sin[:128])
-        for mode in ("torch", "cudnn"):
+        for mode, kw in (("torch", dict(default="torch")), ("cudnn", dict(default="cudnn")), ("cudnn_mxfp8", dict(default="cudnn", moe="cudnn_mxfp8"))):
             torch._dynamo.reset()
-            with use_kernels(default=mode), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            with use_kernels(**kw), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 exp = torch._dynamo.explain(layer)(x_in, pos)
             assert exp.graph_break_count == 0, f"{preset} {mode} graph breaks: {exp.break_reasons}"
             assert exp.graph_count == 1, f"{preset} {mode} graph_count={exp.graph_count}"
-            if mode == "cudnn" and has_cudnn:
+            if mode in ("cudnn", "cudnn_mxfp8") and has_cudnn:
                 gm_src = str(exp.graphs[0].code)
-                for op_name in ("cudnn_rmsnorm_fwd", "cudnn_qkv_norm_rope_fwd", "moe_build_tables", "cudnn_moe_swiglu_fwd"):
+                moe_op = "cudnn_mxfp8_moe_swiglu_fwd" if mode == "cudnn_mxfp8" else "cudnn_moe_swiglu_fwd"
+                for op_name in ("cudnn_rmsnorm_fwd", "cudnn_qkv_norm_rope_fwd", "moe_build_tables", moe_op):
                     assert op_name in gm_src, f"{preset} ({mode}): {op_name} did NOT fire in compiled FX graph!"
     os.environ.pop("MINIMIND_MOE_PRESET", None)
-    print(f"[PASS] MoE full-model parity + ZERO sync + ZERO Dynamo graph breaks (CuTeDSL active={has_cudnn}, plan2 & plan3)")
+    print(f"[PASS] MoE full-model parity + ZERO sync + ZERO Dynamo graph breaks (cudnn & cudnn_mxfp8, CuTeDSL active={has_cudnn})")
+
+
+def test_mxfp8_multistep_convergence():
+    """Verify 25-step compiled training convergence of cudnn_mxfp8 vs cudnn BF16."""
+    os.environ.pop("MINIMIND_MOE_PRESET", None)
+    cfg = MiniMindConfig(
+        hidden_size=1024, num_hidden_layers=2, use_moe=True,
+        num_attention_heads=8, num_key_value_heads=4,
+        num_experts=8, num_experts_per_tok=2, moe_intermediate_size=1024,
+    )
+    torch.manual_seed(42)
+    base = MiniMindForCausalLM(cfg).cuda()
+    init_sd = {k: v.clone() for k, v in base.state_dict().items()}
+    pattern = torch.randint(0, cfg.vocab_size, (4, 128), device="cuda")
+
+    hist = {}
+    for label, kw in (("bf16", dict(default="cudnn")), ("mxfp8", dict(default="cudnn", moe="cudnn_mxfp8"))):
+        torch.manual_seed(123)
+        m = MiniMindForCausalLM(cfg).cuda()
+        m.load_state_dict(init_sd, strict=True)
+        m = compile_model(m)
+        opt = torch.optim.AdamW(m.parameters(), lr=5e-4, fused=True)
+        losses = []
+        with use_kernels(**kw):
+            for _ in range(25):
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    out = m(pattern, labels=pattern)
+                    total = out.loss + out.aux_loss
+                total.backward()
+                torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+                opt.step()
+                assert torch.isfinite(out.loss).item(), f"{label} non-finite loss"
+                losses.append(out.loss.item())
+        hist[label] = losses
+
+    bf16_start, bf16_end = hist["bf16"][0], hist["bf16"][-1]
+    fp8_start, fp8_end = hist["mxfp8"][0], hist["mxfp8"][-1]
+    assert fp8_end < fp8_start - 1.5, f"mxfp8 did not converge: {fp8_start:.4f} -> {fp8_end:.4f}"
+    assert abs(fp8_end - bf16_end) < 0.25, f"mxfp8 diverged from bf16: bf16={bf16_end:.4f}, mxfp8={fp8_end:.4f}"
+    print(f"[PASS] 25-step compiled convergence: bf16 {bf16_start:.4f}->{bf16_end:.4f}, cudnn_mxfp8 {fp8_start:.4f}->{fp8_end:.4f}")
 
 
 def test_compiled_checkpoint_legacy_and_kvcache():
@@ -307,5 +363,6 @@ if __name__ == "__main__":
     test_chunked_ce_parity_and_edge_cases()
     test_dense_full_model_grad_parity()
     test_full_model_zero_sync_dispatch_and_dynamo()
+    test_mxfp8_multistep_convergence()
     test_compiled_checkpoint_legacy_and_kvcache()
-    print("\nALL STAGE-4 KERNEL VERIFICATION GATES PASSED!")
+    print("\nALL STAGE-5 KERNEL VERIFICATION GATES PASSED!")
