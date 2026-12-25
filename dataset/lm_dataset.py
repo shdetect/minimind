@@ -274,6 +274,69 @@ class RLAIFDataset(Dataset):
             'answer': ""
         }
 
+
+class RLVRDataset(Dataset):
+    """JSONL dataset for Math/Code RLVR with deterministic ground-truth answers or unit tests."""
+
+    def __init__(self, jsonl_path, tokenizer, max_length=1024, thinking_ratio=1.0, system_prompt=None):
+        super().__init__()
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.thinking_ratio = thinking_ratio
+        self.system_prompt = system_prompt
+        self.samples = []
+        with open(jsonl_path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    self.samples.append(json.loads(line))
+
+    def __len__(self):
+        return len(self.samples)
+
+    def _build_prompt(self, sample):
+        if 'conversations' in sample:
+            convs = list(sample['conversations'])
+            if convs and convs[-1].get('role') == 'assistant':
+                convs = convs[:-1]
+        else:
+            convs = []
+            sys_txt = sample.get('system', self.system_prompt)
+            if sys_txt:
+                convs.append({'role': 'system', 'content': str(sys_txt)})
+            convs.append({'role': 'user', 'content': str(sample['prompt'])})
+        use_thinking = random.random() < self.thinking_ratio
+        return self.tokenizer.apply_chat_template(
+            convs,
+            tokenize=False,
+            open_thinking=use_thinking,
+            add_generation_prompt=True,
+        )
+
+    def __getitem__(self, index):
+        sample = self.samples[index]
+        tests = sample.get('tests')
+        task_type = sample.get('task_type') or ('code' if tests else 'math')
+        answer = sample.get('answer', sample.get('gt', ''))
+        return {
+            'prompt': self._build_prompt(sample),
+            'answer': '' if answer is None else str(answer),
+            'tests': tests,
+            'task_type': str(task_type).lower(),
+            'entry_point': sample.get('entry_point'),
+        }
+
+
+def rlvr_collate_fn(batch):
+    """Preserve variable-length unit-test lists without PyTorch tensor transposition."""
+    return {
+        'prompt': [b['prompt'] for b in batch],
+        'answer': [b['answer'] for b in batch],
+        'tests': [b['tests'] for b in batch],
+        'task_type': [b['task_type'] for b in batch],
+        'entry_point': [b['entry_point'] for b in batch],
+    }
+
 class AgentRLDataset(Dataset):
     def __init__(self, jsonl_path, tokenizer, max_length=1024):
         super().__init__()

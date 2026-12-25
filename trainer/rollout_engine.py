@@ -70,22 +70,37 @@ class TorchRolloutEngine(RolloutEngine):
     
     def rollout(self, prompt_ids: Tensor, attention_mask: Tensor, num_generations: int, max_new_tokens: int, temperature: float = 0.8) -> RolloutResult:
         model = self.policy_model.module if isinstance(self.policy_model, DistributedDataParallel) else self.policy_model
+        model = getattr(model, "_orig_mod", model)
+        was_training = model.training
+        inner = getattr(model, "model", None)
+        layers = getattr(inner, "layers", None)
+        saved_layers = list(layers) if layers is not None else None
         ctx = self.autocast_ctx if self.autocast_ctx else nullcontext()
-        with torch.no_grad(), ctx:
-            output_ids = model.generate(
-                input_ids=prompt_ids.repeat_interleave(num_generations, dim=0),
-                attention_mask=attention_mask.repeat_interleave(num_generations, dim=0),
-                max_new_tokens=max_new_tokens,
-                do_sample=True,
-                temperature=temperature,
-                num_return_sequences=1,
-                pad_token_id=self.tokenizer.pad_token_id,
-                eos_token_id=self.tokenizer.eos_token_id,
-            ).clone()  # [B*num_gen, P+R]
-            prompt_len = prompt_ids.size(1)
-            completion_ids = output_ids[:, prompt_len:]  # [B*num_gen, R]
-            full_mask = torch.cat([attention_mask.repeat_interleave(num_generations, dim=0), attention_mask.new_ones(output_ids.size(0), completion_ids.size(1))], dim=1)
-            per_token_logps = compute_per_token_logps(self.policy_model, output_ids, completion_ids.size(1), attention_mask=full_mask)
+        try:
+            model.eval()
+            if saved_layers is not None:
+                for i, layer in enumerate(saved_layers):
+                    layers[i] = getattr(layer, "_orig_mod", layer)
+            with torch.no_grad(), ctx:
+                output_ids = model.generate(
+                    input_ids=prompt_ids.repeat_interleave(num_generations, dim=0),
+                    attention_mask=attention_mask.repeat_interleave(num_generations, dim=0),
+                    max_new_tokens=max_new_tokens,
+                    do_sample=True,
+                    temperature=temperature,
+                    num_return_sequences=1,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                    eos_token_id=self.tokenizer.eos_token_id,
+                ).clone()  # [B*num_gen, P+R]
+                prompt_len = prompt_ids.size(1)
+                completion_ids = output_ids[:, prompt_len:]  # [B*num_gen, R]
+                full_mask = torch.cat([attention_mask.repeat_interleave(num_generations, dim=0), attention_mask.new_ones(output_ids.size(0), completion_ids.size(1))], dim=1)
+                per_token_logps = compute_per_token_logps(model, output_ids, completion_ids.size(1), attention_mask=full_mask)
+        finally:
+            if saved_layers is not None:
+                for i, layer in enumerate(saved_layers):
+                    layers[i] = layer
+            model.train(was_training)
         completions = self.tokenizer.batch_decode(completion_ids, skip_special_tokens=True)
         return RolloutResult(output_ids, completion_ids, per_token_logps, completions,
                              prompt_ids.new_full((output_ids.size(0),), prompt_len),
