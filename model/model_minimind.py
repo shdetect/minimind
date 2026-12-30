@@ -8,6 +8,7 @@ from .kernels import build_doc_causal_mask, fused_linear_cross_entropy, get_kern
 MOE_ARCH_PRESETS = {
     "plan3": {"num_attention_heads": 16, "num_key_value_heads": 4, "num_experts": 16, "num_experts_per_tok": 4, "moe_intermediate_size": 768, "router_aux_loss_coef": 1e-3},
     "plan2": {"num_attention_heads": 8, "num_key_value_heads": 4, "num_experts": 16, "num_experts_per_tok": 2, "moe_intermediate_size": 1024, "router_aux_loss_coef": 1e-3},
+    "v2_1b": {"num_attention_heads": 10, "num_key_value_heads": 2, "num_experts": 16, "num_experts_per_tok": 2, "moe_intermediate_size": 1024, "router_aux_loss_coef": 1e-3},
 }
 
 # 🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏🌎🌍🌏

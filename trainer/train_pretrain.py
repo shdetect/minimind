@@ -113,6 +113,8 @@ if __name__ == "__main__":
     parser.add_argument('--intra_doc_mask', default=0, type=int, choices=[0, 1], help="Packed预训练启用文档隔离因果掩码与RoPE重置")
     parser.add_argument('--seed', default=42, type=int, help="随机种子（DDP下每个rank为seed+rank，每轮为seed+epoch）")
     parser.add_argument("--data_path", type=str, default="../dataset/pretrain_t2t_mini.jsonl", help="预训练数据路径")
+    parser.add_argument("--tokenizer_path", type=str, default="../model", help="Tokenizer路径（支持6.4K/32K/64K等任意词表）")
+    parser.add_argument('--vocab_size', default=0, type=int, help="词表大小（0表示自动按tokenizer向上对齐64）")
     parser.add_argument('--from_weight', default='none', type=str, help="基于哪个权重训练，为none则从头开始")
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
@@ -130,6 +132,7 @@ if __name__ == "__main__":
     lm_config = MiniMindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
+        vocab_size=args.vocab_size if args.vocab_size > 0 else 6400,
         use_moe=bool(args.use_moe),
         num_shared_experts=args.num_shared_experts,
         aux_loss_free=bool(args.aux_loss_free),
@@ -155,7 +158,7 @@ if __name__ == "__main__":
         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
     
     # ========== 5. 定义模型、数据、优化器 ==========
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+    model, tokenizer = init_model(lm_config, args.from_weight, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir, device=args.device)
     if args.data_path.endswith(".bin"):
         train_ds = PackedPretrainDataset(args.data_path, max_length=args.max_seq_len)
         Logger(f'PackedPretrainDataset: {len(train_ds):,} chunks x {args.max_seq_len} ({len(train_ds)*args.max_seq_len/1e9:.3f}B tokens, 0% pad)')

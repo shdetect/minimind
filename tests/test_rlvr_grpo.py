@@ -206,6 +206,25 @@ def test_dr_grpo_unbiased_loss():
     )
     loss_z.backward()
     assert zf == 1.0 and torch.all(adv_z == 0.0) and torch.all(lp3.grad == 0.0)
+
+    # 3. active_group_norm prevents dead groups from diluting active-group gradient, and KL_ref is non-negative k3
+    old4 = torch.full((4, 8), -1.0)
+    ref4 = torch.full((4, 8), -1.2)
+    mask4 = torch.ones((4, 8), dtype=torch.int32)
+    rew4 = torch.tensor([1.0, 0.0, 0.0, 0.0])  # group 0 active, group 1 dead -> zero_adv_frac=0.5
+    lp_a = old4.clone().requires_grad_(True)
+    loss_a, _, kl_a, zf_a = compute_grpo_loss(
+        lp_a, old4, ref4, rew4, mask4, num_generations=2,
+        loss_type="dr_grpo", beta=0.05, max_gen_len=8, active_group_norm=True,
+    )
+    lp_b = old4.clone().requires_grad_(True)
+    loss_b, _, kl_b, _ = compute_grpo_loss(
+        lp_b, old4, ref4, rew4, mask4, num_generations=2,
+        loss_type="dr_grpo", beta=0.05, max_gen_len=8, active_group_norm=False,
+    )
+    loss_a.backward(); loss_b.backward()
+    assert abs(zf_a - 0.5) < 1e-6 and kl_a > 0.0 and abs(kl_a - kl_b) < 1e-6
+    assert abs(lp_a.grad[0, 0].item() / lp_b.grad[0, 0].item() - 2.0) < 1e-4
     print("[PASS] test_dr_grpo_unbiased_loss")
 
 

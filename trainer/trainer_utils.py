@@ -214,11 +214,21 @@ def lm_checkpoint(lm_config, weight='full_sft', model=None, optimizer=None, epoc
 # ======== 模型初始化 ========
 def init_model(lm_config, from_weight='pretrain', tokenizer_path='../model', save_dir='../out', device='cuda'):
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    if getattr(lm_config, 'vocab_size', 0) <= 0 or lm_config.vocab_size < len(tokenizer):
+        lm_config.vocab_size = ((len(tokenizer) + 63) // 64) * 64
+    if tokenizer.bos_token_id is not None:
+        lm_config.bos_token_id = int(tokenizer.bos_token_id)
+    if tokenizer.eos_token_id is not None:
+        lm_config.eos_token_id = int(tokenizer.eos_token_id)
     model = MiniMindForCausalLM(lm_config)
 
     if from_weight!= 'none':
         moe_suffix = '_moe' if lm_config.use_moe else ''
-        weight_path = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+        if os.path.isfile(from_weight):
+            weight_path = from_weight
+        else:
+            cand = f'{save_dir}/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
+            weight_path = cand if os.path.isfile(cand) else f'../out/{from_weight}_{lm_config.hidden_size}{moe_suffix}.pth'
         weights = torch.load(weight_path, map_location='cpu')
         model.load_state_dict(weights, strict=False)
         del weights

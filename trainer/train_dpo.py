@@ -153,6 +153,8 @@ if __name__ == "__main__":
     parser.add_argument('--aux_loss_free', default=0, type=int, choices=[0, 1], help="是否启用Aux-Loss-Free动态Bias负载均衡")
     parser.add_argument('--router_bias_update_speed', default=1e-2, type=float, help="Aux-Loss-Free动态Bias更新步长gamma")
     parser.add_argument("--data_path", type=str, default="../dataset/dpo.jsonl", help="DPO训练数据路径")
+    parser.add_argument("--tokenizer_path", type=str, default="../model", help="Tokenizer路径（支持6.4K/32K/64K等任意词表）")
+    parser.add_argument('--vocab_size', default=0, type=int, help="词表大小（0表示自动按tokenizer向上对齐64）")
     parser.add_argument('--from_weight', default='full_sft', type=str, help="基于哪个权重训练")
     parser.add_argument('--from_resume', default=0, type=int, choices=[0, 1], help="是否自动检测&续训（0=否，1=是）")
     parser.add_argument('--beta', default=0.15, type=float, help="DPO中的beta参数")
@@ -171,6 +173,7 @@ if __name__ == "__main__":
     lm_config = MiniMindConfig(
         hidden_size=args.hidden_size,
         num_hidden_layers=args.num_hidden_layers,
+        vocab_size=args.vocab_size if args.vocab_size > 0 else 6400,
         use_moe=bool(args.use_moe),
         num_shared_experts=args.num_shared_experts,
         aux_loss_free=bool(args.aux_loss_free),
@@ -194,10 +197,10 @@ if __name__ == "__main__":
         wandb.init(project=args.wandb_project, name=wandb_run_name, id=wandb_id, resume=resume)
     
     # ========== 5. 定义模型和参考模型 ==========
-    model, tokenizer = init_model(lm_config, args.from_weight, device=args.device)
+    model, tokenizer = init_model(lm_config, args.from_weight, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir, device=args.device)
     Logger(f'策略模型总参数量：{sum(p.numel() for p in model.parameters()) / 1e6:.3f} M')
     # 初始化参考模型（ref_model冻结）
-    ref_model, _ = init_model(lm_config, args.from_weight, device=args.device)
+    ref_model, _ = init_model(lm_config, args.from_weight, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir, device=args.device)
     ref_model.eval()
     ref_model.requires_grad_(False)
     Logger(f'参考模型总参数量：{sum(p.numel() for p in ref_model.parameters()) / 1e6:.3f} M')

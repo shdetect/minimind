@@ -47,12 +47,15 @@ def compute_grpo_loss(
     clip_high=0.0,
     beta=0.0,
     max_gen_len=1024,
+    active_group_norm=False,
 ):
     """Compute GRPO / CISPO / Dr.GRPO policy loss and return ``(policy_loss, advantages, kl_ref, zero_adv_frac)``."""
     grouped_rewards = rewards.view(-1, num_generations)  # [B, G]
     mean_r = grouped_rewards.mean(dim=1).repeat_interleave(num_generations)
-    std_r = grouped_rewards.std(dim=1, unbiased=False).repeat_interleave(num_generations)
-    zero_adv_frac = (grouped_rewards.std(dim=1, unbiased=False) < 1e-6).float().mean().item()
+    group_std = grouped_rewards.std(dim=1, unbiased=False)
+    std_r = group_std.repeat_interleave(num_generations)
+    active_groups = group_std >= 1e-6
+    zero_adv_frac = (~active_groups).float().mean().item()
 
     if loss_type == "dr_grpo":
         # Dr.GRPO (Liu et al., 2025): drop std division (no difficulty bias) and normalize by a constant length scale.
@@ -81,7 +84,11 @@ def compute_grpo_loss(
         per_token_loss = -(torch.min(per_token_loss1, per_token_loss2) - beta * per_token_kl)
 
     if loss_type == "dr_grpo":
-        denom = float(mask_f.size(0) * max(int(max_gen_len), 1))
+        if active_group_norm:
+            active_n = max(int(active_groups.sum().item()) * num_generations, num_generations)
+            denom = float(active_n * max(int(max_gen_len), 1))
+        else:
+            denom = float(mask_f.size(0) * max(int(max_gen_len), 1))
         policy_loss = (per_token_loss * mask_f).sum() / denom
     else:
         policy_loss = ((per_token_loss * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp(min=1.0)).mean()
@@ -172,16 +179,6 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
         rewards, reward_metrics = calculate_rewards(prompts, completions, reward_model, batch=batch)  # [B*num_gen]
         rewards = rewards.to(args.device)
 
-        with autocast_ctx:
-            res = model(outputs, attention_mask=full_mask)
-            aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
-            per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
-
-        ref_per_token_logps = None
-        if ref_model is not None and args.beta > 0.0:
-            with torch.no_grad(), autocast_ctx:
-                ref_per_token_logps = F.log_softmax(ref_model(outputs, attention_mask=full_mask).logits[:, :-1, :], dim=-1).gather(2, outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, logp_pos)
-
         if args.debug_mode and is_main_process() and step % args.debug_interval == 0:
             for i in range(len(prompts)):
                 Logger(f"[DEBUG] step={step}, sample[{i}]")
@@ -203,38 +200,90 @@ def grpo_train_epoch(epoch, loader, iters, rollout_engine, ref_model, reward_mod
         eos_idx[is_eos.any(dim=1)] = is_eos.int().argmax(dim=1)[is_eos.any(dim=1)]
         completion_mask = ((torch.arange(is_eos.size(1), device=args.device).expand(is_eos.size(0), -1) <= eos_idx.unsqueeze(1)) & completion_pad_mask).int()  # [B*num_gen, R]
 
-        policy_loss, advantages, kl_ref_val, zero_adv_frac = compute_grpo_loss(
-            per_token_logps,
-            old_per_token_logps,
-            ref_per_token_logps,
-            rewards,
-            completion_mask,
-            args.num_generations,
-            loss_type=args.loss_type,
-            epsilon=args.epsilon,
-            epsilon_high=args.epsilon_high,
-            clip_high=args.clip_high,
-            beta=args.beta,
-            max_gen_len=args.max_gen_len,
-        )
-        loss = (policy_loss + aux_loss) / args.accumulation_steps  # scalar
-        loss.backward()
+        # Optional DAPO-style dynamic filtering: drop zero-variance groups before policy forward/backward.
+        # Synchronize across DDP ranks so all ranks either step together or skip together (never deadlock).
+        grouped_std = rewards.view(-1, args.num_generations).std(dim=1, unbiased=False)
+        active_group_mask = grouped_std >= 1e-6
+        zero_adv_frac = (~active_group_mask).float().mean().item()
+        local_active = int(active_group_mask.sum().item())
+        global_active = local_active
+        if args.filter_zero_adv and dist.is_initialized():
+            cnt = torch.tensor([local_active], dtype=torch.long, device=args.device)
+            dist.all_reduce(cnt, op=dist.ReduceOp.SUM)
+            global_active = int(cnt.item())
 
-        if step % args.accumulation_steps == 0 or step == iters:
-            if args.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
-            scheduler.step()
-            update_moe_router_bias(model)
-            optimizer.zero_grad(set_to_none=True)
+        if args.filter_zero_adv and global_active == 0:
+            policy_loss_val, current_aux_loss, kl_ref_val = 0.0, 0.0, 0.0
+            advantages = torch.zeros_like(rewards)
+            per_token_logps = ref_per_token_logps = None
+        else:
+            if args.filter_zero_adv:
+                if local_active > 0:
+                    keep = active_group_mask.repeat_interleave(args.num_generations)
+                    rank_active_scale = 1.0
+                else:
+                    # Keep 1 dummy group with zero policy/KL weight so DDP AllReduce stays in lockstep.
+                    keep = torch.zeros(rewards.size(0), dtype=torch.bool, device=args.device)
+                    keep[:args.num_generations] = True
+                    rank_active_scale = 0.0
+                tr_outputs = outputs[keep]
+                tr_full_mask = full_mask[keep]
+                tr_logp_pos = logp_pos[keep]
+                tr_old_logps = old_per_token_logps[keep]
+                tr_rewards = rewards[keep]
+                tr_comp_mask = completion_mask[keep]
+            else:
+                tr_outputs, tr_full_mask, tr_logp_pos = outputs, full_mask, logp_pos
+                tr_old_logps, tr_rewards, tr_comp_mask = old_per_token_logps, rewards, completion_mask
+                rank_active_scale = 1.0
 
-        if step % args.log_interval == 0 or step == iters:
+            ref_per_token_logps = None
+            if ref_model is not None and args.beta > 0.0 and rank_active_scale > 0.0:
+                with torch.no_grad(), autocast_ctx:
+                    ref_per_token_logps = F.log_softmax(ref_model(tr_outputs, attention_mask=tr_full_mask).logits[:, :-1, :], dim=-1).gather(2, tr_outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, tr_logp_pos)
+
+            n_inner = max(int(args.num_inner_updates), 1)
+            for inner_idx in range(n_inner):
+                with autocast_ctx:
+                    res = model(tr_outputs, attention_mask=tr_full_mask)
+                    aux_loss = res.aux_loss if lm_config.use_moe else torch.tensor(0.0, device=args.device)
+                    per_token_logps = F.log_softmax(res.logits[:, :-1, :], dim=-1).gather(2, tr_outputs[:, 1:].unsqueeze(-1)).squeeze(-1).gather(1, tr_logp_pos)
+
+                policy_loss, advantages, kl_ref_val, _ = compute_grpo_loss(
+                    per_token_logps,
+                    tr_old_logps,
+                    ref_per_token_logps,
+                    tr_rewards,
+                    tr_comp_mask,
+                    args.num_generations,
+                    loss_type=args.loss_type,
+                    epsilon=args.epsilon,
+                    epsilon_high=args.epsilon_high,
+                    clip_high=args.clip_high,
+                    beta=args.beta if rank_active_scale > 0.0 else 0.0,
+                    max_gen_len=args.max_gen_len,
+                    active_group_norm=bool(args.active_group_norm),
+                )
+                loss = ((policy_loss * rank_active_scale) + (aux_loss * rank_active_scale)) / args.accumulation_steps
+                loss.backward()
+
+                if (step % args.accumulation_steps == 0 or step == iters) or n_inner > 1:
+                    if args.grad_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    optimizer.step()
+                    if inner_idx == n_inner - 1:
+                        scheduler.step()
+                    update_moe_router_bias(model)
+                    optimizer.zero_grad(set_to_none=True)
+
             policy_loss_val = loss.item() * args.accumulation_steps
             current_aux_loss = aux_loss.item()
+
+        if step % args.log_interval == 0 or step == iters:
             avg_reward_val = rewards.mean().item()
             avg_len_val = completion_mask.sum(dim=1).float().mean().item()
             advantages_mean_val = advantages.mean().item()
-            advantages_std_val = advantages.std().item()
+            advantages_std_val = advantages.std().item() if advantages.numel() > 1 else 0.0
             current_lr = optimizer.param_groups[0]['lr']
 
             rlvr_str = ''
@@ -315,12 +364,17 @@ if __name__ == "__main__":
     parser.add_argument("--max_gen_len", type=int, default=1024, help="生成的最大长度")
     parser.add_argument("--temperature", type=float, default=0.8, help="Rollout采样温度")
     parser.add_argument("--data_path", type=str, default="../dataset/rlaif.jsonl", help="RLAIF或RLVR数据路径")
+    parser.add_argument("--tokenizer_path", type=str, default="../model", help="Tokenizer路径（支持6.4K/32K/64K等任意词表）")
+    parser.add_argument('--vocab_size', default=0, type=int, help="词表大小（0表示自动按tokenizer向上对齐64）")
     parser.add_argument("--num_generations", type=int, default=6, help="每个prompt生成的样本数")
     parser.add_argument("--beta", type=float, default=0.1, help="KL惩罚系数（设为0可跳过ref_model节省显存）")
     parser.add_argument("--loss_type", type=str, default="cispo", choices=["grpo", "cispo", "dr_grpo"], help="loss类型")
     parser.add_argument("--epsilon", type=float, default=0.2, help="GRPO/Dr.GRPO的PPO clip下界epsilon")
     parser.add_argument("--clip_high", type=float, default=0.0, help="GRPO/Dr.GRPO的PPO clip上界（<=0则复用epsilon）")
     parser.add_argument("--epsilon_high", type=float, default=5.0, help="CISPO的ratio截断上界")
+    parser.add_argument("--filter_zero_adv", default=0, type=int, choices=[0, 1], help="DAPO风格动态过滤：前反向丢弃组内零方差样本（全0/全1组）")
+    parser.add_argument("--active_group_norm", default=0, type=int, choices=[0, 1], help="Dr.GRPO仅按非零方差有效组数归一化，避免死组稀释梯度")
+    parser.add_argument("--num_inner_updates", default=1, type=int, help="每次rollout执行的策略内循环更新步数（配合clip_high复用rollout）")
     parser.add_argument("--reward_mode", type=str, default="rm", choices=["rm", "rlvr"], help="奖励模式：rm=神经RewardModel，rlvr=数学/代码确定性验证器")
     parser.add_argument("--format_reward", type=float, default=0.0, help="RLVR模式下规范闭合</think>的轻量格式奖励")
     parser.add_argument("--code_timeout", type=float, default=3.0, help="RLVR代码单测沙箱单样本超时秒数")
@@ -351,6 +405,7 @@ if __name__ == "__main__":
     os.makedirs(args.save_dir, exist_ok=True)
     lm_config = MiniMindConfig(
         hidden_size=args.hidden_size, num_hidden_layers=args.num_hidden_layers,
+        vocab_size=args.vocab_size if args.vocab_size > 0 else 6400,
         max_seq_len=args.max_seq_len + args.max_gen_len, use_moe=bool(args.use_moe),
         num_shared_experts=args.num_shared_experts, aux_loss_free=bool(args.aux_loss_free),
         router_bias_update_speed=args.router_bias_update_speed,
@@ -375,12 +430,12 @@ if __name__ == "__main__":
     # ========== 5. 初始化模型和数据 ==========
     base_weight = args.from_weight
     # Policy模型
-    model, tokenizer = init_model(lm_config, base_weight, device=args.device)
+    model, tokenizer = init_model(lm_config, base_weight, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir, device=args.device)
     get_model_params(model, lm_config)
     # Reference模型（beta==0时跳过，节省一份模型显存与前向算力）
     ref_model = None
     if args.beta > 0.0:
-        ref_model, _ = init_model(lm_config, base_weight, device=args.device)
+        ref_model, _ = init_model(lm_config, base_weight, tokenizer_path=args.tokenizer_path, save_dir=args.save_dir, device=args.device)
         ref_model = ref_model.eval().requires_grad_(False)
     # Reward模型（RLVR确定性验证模式无需加载神经RM）
     reward_model = None
